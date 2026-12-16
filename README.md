@@ -1,6 +1,9 @@
-# comic++
+# 图+ (Pic+)
 
-跨平台看图 / 看漫画的桌面阅读器。Rust 原生自绘（winit + wgpu + egui），无标题栏、按平台切换的
+原名 comic++；英文名 Pic+，可执行文件 `PicPlus.exe`。数据目录仍沿用 `%LOCALAPPDATA%\comicpp`，
+这样改名后最近打开、窗口状态和封面缓存都不会丢。
+
+跨平台看图为主、看漫画为辅的桌面阅读器。Rust 原生自绘（winit + wgpu + egui），无标题栏、按平台切换的
 窗口按钮、底部拉手式缩略图抽屉，重点优化「上千页压缩包快速翻页不掉帧」。
 
 ![screenshot](testdata/f_light.png)
@@ -53,20 +56,30 @@ wgpu 一套 API 覆盖 DX12 / Metal / Vulkan。所以选型：**Rust + 原生窗
   投影；**当前页那张的投影明显更大一圈也更深**，其余的很轻。
 - 缩略图未选中的压到 66% 亮度（浅色下 86%，免得灰成一片），hover 上浮 3px，当前页给满亮度；
   横向滚动带惯性（阻尼 0.92）。
-- **左侧「最近打开」**：左上角一个时钟按钮，点开竖排显示最近 6 条记录（图片 / 压缩包 / 文件夹都认），
+- **左侧「最近打开」**：左上角时钟标签，点开竖排显示最近 6 条记录（图片 / 压缩包 / 文件夹都认），
   每条一行：首图封面（62×76、3px 圆角）、类型和文件名；窗口矮的时候整块面板都能滚——滚轮、按住往下拖都行，
   滚动按整行对齐，顶上半截不会留一条黑杠；指针压在面板上时滚轮只滚列表、不翻页。点条目不会立刻把面板收掉：
   那一条留在高亮里，等右侧新页面真的出来再等 1 秒，然后用 0.22 秒渐隐，底下缩略图跟着重载。
+  这 1 秒和渐隐只在鼠标移出左栏之后才开始：指针还停在左侧标签、列表或下方空白里时，面板一直保持展开。
   面板开着这段时间列表顺序是定住的——点了哪条它也不往上跳，等面板彻底收起才把这条提到首位，
   免得看着像列表自己在乱换。
   记录落盘到 `%LOCALAPPDATA%\comicpp\recent.txt`，启动就恢复。
 - **封面磁盘缓存**：封面按「路径 + 修改时间 + 大小」哈希存到 `%LOCALAPPDATA%\comicpp\covers\<hash>.png`
   （240px 宽的小图），命中就直接读小图，不再重解；目录只保留最近 100 张，自动淘汰最老的。7z 这种
   首开要解包的，第二次启动封面也几乎瞬间出来。
+- **小锁（隐藏内容）**：时钟和保险箱两个图标常驻在左上角，是同一块左栏的两个标签，互斥切换。
+  点保险箱标签，隐藏内容直接显示在左栏里，不弹居中面板、不压暗画面。在图片 / 压缩包 / 文件夹的封面上
+  点右键，选「锁定」，内容就从最近列表里移走，藏进小锁；第一次锁定仍需用独立设置框设 4 位数字密码，
+  之后进入时密码直接在左栏内联输入。同一次运行里解锁过，切到时钟再切回来不用重复输密码；
+  隐藏页右上角的「锁定」可以立刻重新锁上。隐藏页里左键打开、右键「解除锁定」把条目放回最近列表。
+  密码只存加盐哈希，锁起来的路径存在 `%LOCALAPPDATA%\comicpp\lock.txt`（和 `recent.txt` 分开）。
 - **窗口尺寸和位置会记住**：退出时写 `%LOCALAPPDATA%\comicpp\state.txt`（x/y/w/h 外加单双页、漫画左右朝向），
   下次启动按原样回来；尺寸明显不对或坐标跑到屏幕外就当没记过，回到默认 1180×690。
 - 键盘翻页、滚轮翻页、拖放文件/文件夹打开、Ctrl+O 文件对话框。
 - 自然排序（`1.jpg 2.jpg ... 10.jpg`），文件夹书源递归。
+- **右下角设置入口**：平时隐身，鼠标扫到窗口右下角才浮出一个齿轮；点开目前只有「关联」一项，
+  一次把 图+ 写进所有支持格式的右键「打开方式 / 默认应用」候选（22 种），不改用户当前的默认程序。
+  命令行等价物：`PicPlus.exe --associate`。
 
 ## 支持格式
 
@@ -77,7 +90,11 @@ wgpu 一套 API 覆盖 DX12 / Metal / Vulkan。所以选型：**Rust + 原生窗
 | `.zip` / `.cbz` | central directory 随机访问，按页 inflate |
 | `.7z` / `.cb7` | 首次打开整包解压到 `%LOCALAPPDATA%\comicpp\sz\<hash>`，之后按本地文件随机读 |
 
-图片：jpg / jpeg / jfif / png / webp / gif / bmp / tif / tiff / tga / jp2 / qoi。
+图片：jpg / jpeg / jfif / png / webp / gif / bmp / tif / tiff / tga / jp2 / qoi / avif / psd（读取文件内的合成图，不解析图层，支持 RGB / 灰度 / CMYK / 索引色，8/16 位，raw / RLE / ZIP 压缩）。
+
+画稿：`.sai`（SAI 1 分页加密容器，逐层解密合成整页）、`.sai2`（优先读文件里合好的 `intg`）、
+`.sssp`（OpenRaster zip，优先 `mergedimage.png`）。三种格式都支持整页查看；缩略图优先用文件自带的预览块，
+没有预览块时才退回整页缩小。
 
 ## 快捷键
 
@@ -123,7 +140,7 @@ release 跑。
 ```powershell
 cd "E:\000 app\comic++"
 cargo build --release
-.\target\release\comicpp.exe "D:\comics\xxx.cbz"
+.\target\release\picplus.exe "D:\comics\xxx.cbz"
 ```
 
 跨平台：Windows / macOS / Linux 同一套代码，无平台特定渲染代码；只有字体路径、DWM 调用和 7z/封面
@@ -132,27 +149,27 @@ cargo build --release
 自带一个压测开关：
 
 ```powershell
-.\target\release\comicpp.exe "testdata\big1000.zip" --auto
+.\target\release\picplus.exe "testdata\big1000.zip" --auto
 # 每 3 帧自动翻一页，每 40 帧往 testdata\perf.txt 追加 avg/worst 帧时间
 
-.\target\release\comicpp.exe --demo-recent
+.\target\release\picplus.exe --demo-recent
 # 0.7s 后自动打开「最近打开」面板，1.6s 时模拟点第二条，用来看「点了之后延时渐隐」这一段
 
-.\target\release\comicpp.exe "testdata\album\04.png" --spread
+.\target\release\picplus.exe "testdata\album\04.png" --spread
 # 一启动就是双页（左 04、右 05）
 
-.\target\release\comicpp.exe "testdata\album\04.png" --demo-spread
+.\target\release\picplus.exe "testdata\album\04.png" --demo-spread
 # 1.4s 时替你做一次「左图往右拖」的对调，0.42s 动画，看谁压过去、谁让路
 
-.\target\release\comicpp.exe "testdata\album\04.png" --demo-spread-hold
+.\target\release\picplus.exe "testdata\album\04.png" --demo-spread-hold
 # 同样 1.4s 触发，但停在动画正中间，方便截图核对「一张在上面、一张缩着沉下去」
 
-.\target\release\comicpp.exe "testdata\cvtest\01.png" --spread --demo-drag
+.\target\release\picplus.exe "testdata\cvtest\01.png" --spread --demo-drag
 # 走和真鼠标同一条通道连拖三轮（左图往右、右图往左、再左图往右），验「能反复拖」；
 # 过程写进 %LOCALAPPDATA%\comicpp\drag.log
 ```
 
-对调的判定逻辑抽成了纯函数 `spread_release`，并配了单测：`cargo test --bin comicpp`
+对调的判定逻辑抽成了纯函数 `spread_release`，并配了单测：`cargo test --bin picplus`
 里 `spread_swap_repeats` 跑手势换算、`drag_sequence_repeats_end_to_end` 走完整的按下 / 移动 / 松手
 （含命中判定）连做三轮，进度必须 0→1→0→1 来回。
 
@@ -167,6 +184,8 @@ src/ui.rs     自绘 UI：浅/深主题取色、平台化窗口按钮、直角�
 
 ## 已知限制
 
+- 小锁是**界面级隐藏**：密码校验通过后才会在隐藏页显示封面、才允许点开；但文件本身没有加密，
+  用别的软件按路径仍能直接打开。要真正的保密请配合磁盘加密 / 加密压缩包。
 - `.rar` / `.cbr` 未支持（RAR 是私有算法，纯 Rust 没有可靠实现；需要时先解压或转 zip）。
 - 7z 首次打开会同步解压整包，几百 MB 的包首开会黑屏一会儿（有磁盘缓存，第二次秒开）。
 - 缩略图只有内存缓存，重启后重新生成；封面才有磁盘缓存。

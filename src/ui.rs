@@ -6,7 +6,7 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -61,8 +61,14 @@ pub struct Viewer {
 
     full: HashMap<usize, TextureHandle>,
     thumbs: HashMap<usize, TextureHandle>,
-    thumb_index: usize,
-    thumb_budget: usize,
+    /// 解码失败的页：不再反复重排，也不显示「载入中…」
+    failed_full: HashSet<usize>,
+    failed_thumbs: HashSet<usize>,
+    /// 底部缩略图条这一帧看得见的页码区间；抽屉收起时 valid = false，不再解码缩略图
+    thumb_win: (usize, usize),
+    thumb_win_valid: bool,
+    /// 已经解好、还没上传显存的整页：一帧最多传两张，别一口气往 GPU 塞几百 MB
+    pending_full: Vec<(usize, egui::ColorImage)>,
 
     strip_scroll: f32,
     strip_velocity: f32,
@@ -101,12 +107,29 @@ pub struct Viewer {
     recent_active: Option<PathBuf>,
     /// 面板开着时点过的那条，等面板收起再提到最前
     recent_pending: Option<PathBuf>,
+    /// 小锁：被锁起来的图片 / 压缩包，平时不混在「最近打开」里
+    locked: Vec<RecentItem>,
+    /// 安全锁密码：加盐哈希 + 盐，不把 4 位数字明文写盘
+    lock_salt: String,
+    lock_hash: Option<String>,
+    /// 小锁的隐藏内容标签页有没有开着 / 这一开有没有通过密码
+    vault_open: bool,
+    vault_unlocked: bool,
+    vault_scroll: f32,
+    /// 隐藏内容标签页里的 4 位密码输入（内联，不弹窗）
+    vault_pin: Option<PinDialog>,
+    /// 封面上的右键菜单
+    lock_menu: Option<LockMenu>,
+    /// 输入 4 位密码的小弹窗
+    pin: Option<PinDialog>,
     /// `--demo-recent`：自动开面板并点第二条，给延时渐隐做验收用
     demo: bool,
     demo_start: std::time::Instant,
     demo_fired: bool,
-    cover_tx: crossbeam_channel::Sender<CoverArt>,
     cover_rx: crossbeam_channel::Receiver<CoverArt>,
+    /// 封面任务队列：只开一个线程，面板真打开时才往里排，别一启动就解三张几千万像素的图
+    cover_job_tx: crossbeam_channel::Sender<PathBuf>,
+    cover_inflight: std::collections::HashSet<PathBuf>,
 
     theme: Theme,
     /// 当前整页图占的矩形，用来判断右键是否落在空白处
@@ -115,6 +138,10 @@ pub struct Viewer {
     page_rect2: Option<Rect>,
     /// 单页 / 双页
     spread: bool,
+    /// 命令行点名要双页（--spread / 演示开关）：这时单张图也照双页摆，方便验收
+    spread_cli: bool,
+    /// 这本是从单张图点开的：强制单页（用户手动点切换仍然可以开双页）
+    spread_off: bool,
     /// 双页里左右对调的进度：0 = 正常，1 = 对调
     spread_t: f32,
     /// 对调动画要去的地方
@@ -142,12 +169,95 @@ pub struct Viewer {
     demo_drag_span: f32,
     /// 按帧计数的进度：窗口被遮住时帧会很稀，用时间轴跑不可靠
     demo_drag_frames: u32,
+    /// 右下角设置入口：鼠标扫到角落才浮出来，点开是多小的一个面板
+    settings_open: bool,
+    /// 面板里那行小字：关联结果留 6 秒
+    settings_note: Option<(String, std::time::Instant)>,
 }
 
 impl Default for Viewer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 封面右键菜单：锁定 / 解除锁定
+struct LockMenu {
+    path: PathBuf,
+    pos: Pos2,
+    unlock: bool,
+    /// 刚弹出来的这一帧不吃输入：否则弹菜单的右键会被当成「点到外面」，
+    /// 菜单只活一帧就消失，根本点不到
+    fresh: bool,
+}
+
+/// 右键小菜单这一帧该干什么：留着、收起、还是执行
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LockMenuInput {
+    Keep,
+    Dismiss,
+    Act,
+}
+
+/// 单独抽出来，是为了能单测「弹菜单的那一下右键不能把它自己关掉」
+fn lock_menu_input(fresh: bool, clicked: bool, right: bool, hot: bool) -> LockMenuInput {
+    if fresh {
+        // 弹出来的这一帧只画不判：右键的 secondary_clicked 要到下一帧才归零
+        return LockMenuInput::Keep;
+    }
+    if right && !hot {
+        return LockMenuInput::Dismiss;
+    }
+    if clicked && hot {
+        return LockMenuInput::Act;
+    }
+    if clicked {
+        return LockMenuInput::Dismiss;
+    }
+    LockMenuInput::Keep
+}
+
+/// 4 位安全锁密码输入状态：首次设置（弹窗），或进隐藏内容标签页时内联输入
+struct PinDialog {
+    /// 要锁哪一项；None 表示只是进小锁页面
+    target: Option<PathBuf>,
+    /// true = 首次设置密码，false = 输入老密码
+    setting: bool,
+    digits: String,
+    error: bool,
+}
+
+/// 处理 4 位密码输入：数字、退格、Enter 提交、Esc 取消。
+/// 首次设置的弹窗和左栏内联解锁共用，省得两处各写一遍。
+fn pin_dialog_events(dlg: &mut PinDialog, ctx: &egui::Context) -> (bool, bool) {
+    let mut submit = false;
+    let mut cancel = false;
+    for e in ctx.input(|i| i.events.clone()) {
+        match e {
+            egui::Event::Text(t) => {
+                for ch in t.chars() {
+                    if ch.is_ascii_digit() && dlg.digits.len() < 4 {
+                        dlg.digits.push(ch);
+                        dlg.error = false;
+                    }
+                }
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                ..
+            } => match key {
+                egui::Key::Backspace => {
+                    dlg.digits.pop();
+                }
+                egui::Key::Enter => submit = true,
+                egui::Key::Escape => cancel = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (submit, cancel)
 }
 
 /// 双页里正在被按住拖的那张：页码、起手 x、起手时的左右朝向、当前位移比例
@@ -179,6 +289,18 @@ fn spread_release(base: f32, idx: usize, current: usize, from_left: bool, f: f32
 impl Viewer {
     pub fn new() -> Self {
         let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
+        // 封面只开一个线程：一次解一张，面板打开时慢慢补，不跟整页解码抢 CPU
+        let (cover_job_tx, cover_job_rx) = crossbeam_channel::unbounded::<PathBuf>();
+        {
+            std::thread::Builder::new()
+                .name("cover".into())
+                .spawn(move || {
+                    while let Ok(path) = cover_job_rx.recv() {
+                        make_cover(path, cover_tx.clone());
+                    }
+                })
+                .ok();
+        }
         // 上次留下的最近记录（只认还在磁盘上的路径）
         let mut recent = Vec::new();
         if let Some(f) = recent_store_path() {
@@ -213,6 +335,50 @@ impl Viewer {
                 }
             }
         }
+        // 小锁里锁着的东西和密码（只存加盐哈希）。锁起来的条目从「最近打开」里拿掉，
+        // 只在隐藏页里出现，普通列表看不到。
+        let mut locked: Vec<RecentItem> = Vec::new();
+        let mut lock_salt = String::new();
+        let mut lock_hash: Option<String> = None;
+        if let Some(f) = lock_store_path() {
+            if let Ok(s) = std::fs::read_to_string(&f) {
+                for line in s.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Some(v) = line.strip_prefix("salt=") {
+                        lock_salt = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("pass=") {
+                        lock_hash = Some(v.trim().to_string());
+                    } else {
+                        let raw = PathBuf::from(line);
+                        if !raw.exists() {
+                            continue;
+                        }
+                        let path = std::fs::canonicalize(&raw).map(norm_path).unwrap_or(raw);
+                        if locked.iter().any(|r| r.path == path) {
+                            continue;
+                        }
+                        let title = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("untitled")
+                            .to_string();
+                        let kind = if path.is_dir() {
+                            "文件夹"
+                        } else if is_archive(&path) {
+                            "压缩包"
+                        } else {
+                            "图片"
+                        };
+                        locked.push(RecentItem {
+                            path,
+                            title,
+                            kind,
+                            cover: None,
+                        });
+                    }
+                }
+            }
+        }
+        recent.retain(|r| !locked.iter().any(|l| l.path == r.path));
         let v = Self {
             book: None,
             book_id: 0,
@@ -220,8 +386,11 @@ impl Viewer {
             decoder: Decoder::new(),
             full: HashMap::new(),
             thumbs: HashMap::new(),
-            thumb_index: 0,
-            thumb_budget: 900,
+            failed_full: HashSet::new(),
+            failed_thumbs: HashSet::new(),
+            thumb_win: (0, 0),
+            thumb_win_valid: false,
+            pending_full: Vec::new(),
             strip_scroll: 0.0,
             strip_velocity: 0.0,
             drawer: 0.0,
@@ -244,17 +413,35 @@ impl Viewer {
             recent_closing: false,
             recent_active: None,
             recent_pending: None,
+            locked,
+            lock_salt: if lock_salt.is_empty() {
+                new_salt()
+            } else {
+                lock_salt
+            },
+            lock_hash,
+            vault_open: false,
+            vault_unlocked: false,
+            vault_scroll: 0.0,
+            vault_pin: None,
+            lock_menu: None,
+            pin: None,
             demo: std::env::args().any(|a| a == "--demo-recent"),
             demo_start: std::time::Instant::now(),
             demo_fired: false,
-            cover_tx,
             cover_rx,
+            cover_job_tx,
+            cover_inflight: std::collections::HashSet::new(),
             theme: Theme::Light,
             page_rect: None,
             page_rect2: None,
             spread: std::env::args().any(|a| {
                 a == "--spread" || a == "--demo-spread" || a == "--demo-spread-hold"
             }),
+            spread_cli: std::env::args().any(|a| {
+                a == "--spread" || a == "--demo-spread" || a == "--demo-spread-hold"
+            }),
+            spread_off: false,
             spread_t: 0.0,
             spread_t_to: 0.0,
             spread_mover: None,
@@ -273,21 +460,22 @@ impl Viewer {
             demo_drag_anchor: Pos2::ZERO,
             demo_drag_span: 400.0,
             demo_drag_frames: 0,
+            settings_open: std::env::args().any(|a| a == "--demo-settings"),
+            settings_note: None,
         };
-        let seeds: Vec<PathBuf> = v.recent.iter().map(|r| r.path.clone()).collect();
-        for p in seeds {
-            spawn_cover(v.cover_tx.clone(), p);
-        }
         v
     }
 
     pub fn open(&mut self, path: &std::path::Path) {
+        crate::trace(&format!("open: start {}", path.display()));
         // 统一成绝对路径：最近记录、封面缓存的 key 才不会因为相对/绝对写法不同而各存一份
         let path = std::fs::canonicalize(path)
             .map(norm_path)
             .unwrap_or_else(|_| path.to_path_buf());
+        let t_book = std::time::Instant::now();
         match Book::open(&path) {
             Ok(b) => {
+                crate::trace(&format!("open: Book::open took {:?} pages={}", t_book.elapsed(), b.len()));
                 let title = b.title.clone();
                 let kind = if path.is_dir() {
                     "文件夹"
@@ -300,10 +488,14 @@ impl Viewer {
                 self.book_id = self.decoder.new_book();
                 self.full.clear();
                 self.thumbs.clear();
+                self.failed_full.clear();
+                self.failed_thumbs.clear();
+                self.pending_full.clear();
+                self.thumb_win = (0, 0);
+                self.thumb_win_valid = false;
                 // 单图打开时 pages 是整目录的图，当前页要定在用户点的那张上
                 let key = path.to_string_lossy().to_string();
                 let start = book.pages.iter().position(|p| p == &key).unwrap_or(0);
-                self.thumb_index = start;
                 self.current = start;
                 self.strip_scroll = 0.0;
                 self.strip_target = None;
@@ -311,6 +503,9 @@ impl Viewer {
                 self.status.clear();
                 // 换书不动左右阅读朝向：漫画的「右开」是要一直用的设置
                 self.spread_drag = None;
+                // 单张图打开的是一张一张的散图，不是跨页漫画：这本书先按单页看。
+                // 用户自己的双页偏好原样留着，换回压缩包/文件夹立刻恢复。
+                self.spread_off = book.single_image && !self.spread_cli;
                 self.book = Some(book);
                 self.note_recent(path.clone(), title, kind);
             }
@@ -320,18 +515,19 @@ impl Viewer {
 
     /// 记一条最近打开，最多留 RECENT_SLOTS 条，封面在后台解第一页
     fn note_recent(&mut self, path: PathBuf, title: String, kind: &'static str) {
+        // 锁起来的东西不回到普通列表：从隐藏页、Ctrl+O、拖入打开都算，
+        // 打开归打开，封面不能又在「最近打开」里露出来
+        if self.locked.iter().any(|r| r.path == path) {
+            return;
+        }
         // 面板开着的时候顺序不许动（用户刚点的那条会跳上去，看着像列表在抽风），
         // 先只更新信息、记下待提升，等面板收起再把它提到最前。
         let open = self.recent_open;
         if let Some(i) = self.recent.iter().position(|r| r.path == path) {
-            let need_cover = {
+            {
                 let item = &mut self.recent[i];
                 item.title = title;
                 item.kind = kind;
-                item.cover.is_none()
-            };
-            if need_cover {
-                spawn_cover(self.cover_tx.clone(), path.clone());
             }
             if open {
                 self.recent_pending = Some(path);
@@ -356,7 +552,6 @@ impl Viewer {
             } else {
                 self.recent.truncate(RECENT_SLOTS);
             }
-            spawn_cover(self.cover_tx.clone(), path);
         }
         self.store_recent();
     }
@@ -388,9 +583,144 @@ impl Viewer {
         let _ = std::fs::write(f, body);
     }
 
+    /// 密码设置弹窗 / 右键菜单有一层开着的时候，底下的翻页和点击都别响应。
+    /// 隐藏内容标签页是普通侧栏，不算 modal：和「最近打开」一样，点画面还能翻页。
+    fn modal_active(&self) -> bool {
+        self.pin.is_some() || self.lock_menu.is_some()
+    }
+
+    /// 点抽屉图标：有密码就在左侧面板里内联输入，没设过就直接进隐藏内容。
+    /// 同一次运行里已经解锁过就保持解锁，切到时钟再切回来不用重复输密码。
+    fn request_vault(&mut self) {
+        if self.lock_hash.is_some() {
+            self.vault_open = true;
+            self.vault_scroll = 0.0;
+            self.recent_open = false;
+            if self.vault_unlocked {
+                self.vault_pin = None;
+            } else {
+                self.vault_pin = Some(PinDialog {
+                    target: None,
+                    setting: false,
+                    digits: String::new(),
+                    error: false,
+                });
+            }
+        } else {
+            self.enter_vault();
+        }
+    }
+
+    fn enter_vault(&mut self) {
+        self.vault_open = true;
+        self.vault_unlocked = true;
+        self.vault_scroll = 0.0;
+        self.vault_pin = None;
+        self.lock_menu = None;
+        self.pin = None;
+        // 进隐藏内容就不再显示普通列表，两块面板只留一块
+        self.recent_open = false;
+    }
+
+    fn close_vault(&mut self) {
+        self.vault_open = false;
+        self.vault_scroll = 0.0;
+        self.vault_pin = None;
+    }
+
+    /// 隐藏内容上方的「锁定」：只锁内容，不收起左栏
+    fn relock_vault(&mut self) {
+        if self.lock_hash.is_none() {
+            return;
+        }
+        self.vault_unlocked = false;
+        self.vault_scroll = 0.0;
+        self.vault_pin = Some(PinDialog {
+            target: None,
+            setting: false,
+            digits: String::new(),
+            error: false,
+        });
+    }
+
+    /// 把一条从「最近打开」挪进小锁
+    fn lock_item(&mut self, path: &std::path::Path) {
+        let item = match self.recent.iter().position(|r| r.path == path) {
+            Some(i) => self.recent.remove(i),
+            None => RecentItem {
+                path: path.to_path_buf(),
+                title: path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled")
+                    .to_string(),
+                kind: if path.is_dir() {
+                    "文件夹"
+                } else if is_archive(path) {
+                    "压缩包"
+                } else {
+                    "图片"
+                },
+                cover: None,
+            },
+        };
+        self.locked.retain(|r| r.path != item.path);
+        self.locked.insert(0, item);
+        self.recent.truncate(RECENT_SLOTS);
+        self.recent_pending = None;
+        self.store_recent();
+        self.store_lock();
+    }
+
+    /// 从隐藏页的右键菜单里解除锁定，放回「最近打开」
+    fn unlock_item(&mut self, path: &std::path::Path) {
+        if let Some(i) = self.locked.iter().position(|r| r.path == path) {
+            let item = self.locked.remove(i);
+            self.recent.retain(|r| r.path != item.path);
+            self.recent.insert(0, item);
+            self.recent.truncate(RECENT_SLOTS);
+            self.store_recent();
+            self.store_lock();
+        }
+    }
+
+    fn store_lock(&self) {
+        let Some(f) = lock_store_path() else { return };
+        if self.lock_hash.is_none() && self.locked.is_empty() {
+            let _ = std::fs::remove_file(&f);
+            return;
+        }
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut body = format!("salt={}\n", self.lock_salt);
+        if let Some(h) = &self.lock_hash {
+            body.push_str(&format!("pass={h}\n"));
+        }
+        for item in &self.locked {
+            body.push_str(&item.path.to_string_lossy());
+            body.push('\n');
+        }
+        let _ = std::fs::write(f, body);
+    }
+
+    fn pin_matches(&self, pin: &str) -> bool {
+        self.lock_hash
+            .as_ref()
+            .map(|h| *h == pin_hash(&self.lock_salt, pin))
+            .unwrap_or(false)
+    }
+
     fn pump_covers(&mut self, ctx: &egui::Context) {
         while let Ok(c) = self.cover_rx.try_recv() {
-            let Some(item) = self.recent.iter_mut().find(|r| r.path == c.path) else {
+            self.cover_inflight.remove(&c.path);
+            // 锁起来的东西也会解封面（进小锁页面才看得到），别让它们卡在占位
+            let host = if self.recent.iter().any(|r| r.path == c.path) {
+                self.recent.iter_mut().find(|r| r.path == c.path)
+            } else {
+                self.locked.iter_mut().find(|r| r.path == c.path)
+            };
+            let Some(item) = host else {
                 continue;
             };
             let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -403,9 +733,24 @@ impl Viewer {
                 TextureOptions::LINEAR,
             ));
         }
-        // 封面是后台线程解的，没到之前每 250ms 主动刷一帧，别让面板停在占位
-        if self.recent.iter().any(|r| r.cover.is_none()) {
+        // 封面只在面板开着的时候才排；没到之前每 250ms 主动刷一帧，别让面板停在占位
+        let panel_open = self.recent_open || self.vault_open;
+        let missing = if self.vault_open {
+            self.locked.iter().any(|r| r.cover.is_none())
+        } else {
+            self.recent.iter().any(|r| r.cover.is_none())
+        };
+        if panel_open && missing {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// 排一张封面：只排一次，后台单线程按顺序解
+    fn request_cover(&mut self, path: &std::path::Path) {
+        if self.cover_inflight.insert(path.to_path_buf()) {
+            if self.cover_job_tx.send(path.to_path_buf()).is_err() {
+                self.cover_inflight.remove(path);
+            }
         }
     }
 
@@ -475,21 +820,27 @@ impl Viewer {
         }
         let idx = idx.min(total - 1);
         if idx != self.current {
+            // 相邻翻页不算「换地方」：下一页的预取可能正好还在 worker 里，
+            // 一按方向键就 bump 会把已经解了一大半的下页作废重解。
+            // 只有跨度大的跳转（点缩略图、拖滑块、Home/End）才作废在途任务。
+            let far = (idx as i64 - self.current as i64).abs() > 3;
             self.current = idx;
-            self.decoder.bump();
+            if far {
+                self.decoder.bump();
+            }
             self.strip_velocity = 0.0;
         }
     }
 
     fn next(&mut self) {
-        let step = if self.spread && self.total() > 1 { 2 } else { 1 };
+        let step = if self.spread_on() && self.total() > 1 { 2 } else { 1 };
         if self.current + 1 < self.total() {
             self.goto((self.current + step).min(self.total() - 1));
         }
     }
 
     fn prev(&mut self) {
-        let step = if self.spread && self.total() > 1 { 2 } else { 1 };
+        let step = if self.spread_on() && self.total() > 1 { 2 } else { 1 };
         self.goto(self.current.saturating_sub(step));
     }
 
@@ -499,20 +850,34 @@ impl Viewer {
             if d.book_id != self.book_id {
                 continue;
             }
-            let color_image =
-                egui::ColorImage::from_rgba_unmultiplied([d.size[0] as usize, d.size[1] as usize], &d.rgba);
+            if d.failed {
+                match d.kind {
+                    Kind::Full => {
+                        self.failed_full.insert(d.idx);
+                    }
+                    Kind::Thumb => {
+                        self.failed_thumbs.insert(d.idx);
+                    }
+                }
+                continue;
+            }
+            if d.size[0] == 0 || d.size[1] == 0 {
+                continue;
+            }
+            let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                [d.size[0] as usize, d.size[1] as usize],
+                &d.rgba,
+            );
             match d.kind {
                 Kind::Full => {
-                    let tex = ctx.load_texture(
-                        format!("full-{}-{}", self.book_id, d.idx),
-                        color_image,
-                        TextureOptions::LINEAR,
-                    );
-                    self.full.insert(d.idx, tex);
-                    // 只留当前页附近，避免上千页纹理把显存吃光
-                    let lo = self.current.saturating_sub(9);
-                    let hi = self.current + 9;
-                    self.full.retain(|k, _| *k >= lo && *k <= hi);
+                    crate::trace(&format!("pump: recv full idx={} size={:?}", d.idx, d.size));
+                    // 已经翻远的整页结果直接丢掉：解都解完了，别再花一份上传带宽。
+                    // 用「离当前页多远」判断而不是代际：翻到下一页时，那一页的在途结果
+                    // 其实正好是现在要的，按代际丢会白白重解一遍。
+                    if d.idx + 2 < self.current || d.idx > self.current + 3 {
+                        continue;
+                    }
+                    self.pending_full.push((d.idx, color_image));
                 }
                 Kind::Thumb => {
                     let tex = ctx.load_texture(
@@ -525,47 +890,117 @@ impl Viewer {
             }
         }
 
-        // 预取：当前页优先，前后各若干页；缩略图从前往后填
+        // 整页上传预算：一帧最多两张，当前页优先。一次塞九张 100MB 的纹理会把主线程钉住。
+        self.pending_full
+            .retain(|(idx, _)| !self.full.contains_key(idx));
+        self.pending_full.sort_by_key(|(idx, _)| {
+            let d = (*idx as i64 - self.current as i64).abs();
+            (d, if *idx < self.current { 1 } else { 0 })
+        });
+        let mut upload_budget = 2;
+        while upload_budget > 0 && !self.pending_full.is_empty() {
+            let (idx, img) = self.pending_full.remove(0);
+            if self.full.contains_key(&idx) {
+                continue;
+            }
+            let tex = ctx.load_texture(
+                format!("full-{}-{}", self.book_id, idx),
+                img,
+                TextureOptions::LINEAR,
+            );
+            self.full.insert(idx, tex);
+            crate::trace(&format!("pump: uploaded full idx={}", idx));
+            upload_budget -= 1;
+        }
+        // 只留当前页前后两页：1000 页的包也不至于把显存吃光
+        let lo = self.current.saturating_sub(2);
+        let hi = self.current + 3;
+        self.full.retain(|k, _| *k >= lo && *k <= hi);
+        // 排了一堆却一直传不上来的（翻太快），留最近的一小把就够
+        if self.pending_full.len() > 6 {
+            let drop = self.pending_full.len() - 6;
+            self.pending_full.drain(6..6 + drop);
+        }
+
         if let Some(book) = self.book.clone() {
             let total = book.len();
-            let cur = self.current;
-            if !self.full.contains_key(&cur) {
-                self.decoder.request_full(&book, cur, self.book_id);
+            if total == 0 {
+                return;
             }
-            for k in 1..=4usize {
-                if cur + k < total && !self.full.contains_key(&(cur + k)) {
-                    self.decoder.request_full(&book, cur + k, self.book_id);
+            let cur = self.current;
+            let two = self.spread_on();
+            let step = if two { 2 } else { 1 };
+
+            // 整页预取：当前页 + 下一组 + 再下一组的一页 + 上一个当前页。
+            // 以前是 ±4（一次排 9 张几千万像素的图），大图一开就把解码池塞死了。
+            // 而且当前页还没出来时只解当前页：别让预取跟它抢那两条解码线程。
+            let mut want: Vec<usize> = Vec::with_capacity(6);
+            want.push(cur);
+            if two && cur + 1 < total {
+                want.push(cur + 1);
+            }
+            if self.full.contains_key(&cur) {
+                for k in 1..=2usize {
+                    let n = cur + step * k;
+                    if n < total {
+                        want.push(n);
+                        if two && n + 1 < total {
+                            want.push(n + 1);
+                        }
+                    }
                 }
-                if cur >= k && !self.full.contains_key(&(cur - k)) {
-                    self.decoder.request_full(&book, cur - k, self.book_id);
+                if cur >= step {
+                    want.push(cur - step);
+                }
+            }
+            for idx in want {
+                if idx >= total {
+                    continue;
+                }
+                if self.full.contains_key(&idx)
+                    || self.failed_full.contains(&idx)
+                    || self.pending_full.iter().any(|(i, _)| *i == idx)
+                {
+                    continue;
+                }
+                self.decoder.request_full(&book, idx, self.book_id);
+                crate::trace(&format!("pump: requested full idx={}", idx));
+            }
+
+            // 缩略图只为「抽屉里看得见的那几张」解：抽屉没拉开就一张都不解。
+            // 一个目录 80 多张几百 MB 的 TIFF，以前一开就全排，等于把机器按在地上。
+            if self.thumb_win_valid {
+                let (lo, hi) = self.thumb_win;
+                let lo = lo.saturating_sub(2);
+                let hi = hi.saturating_add(2).min(total - 1);
+                let mut placed = 0;
+                for idx in lo..=hi {
+                    if placed >= 8 {
+                        break;
+                    }
+                    if !self.thumbs.contains_key(&idx) && !self.failed_thumbs.contains(&idx) {
+                        self.decoder.request_thumb(&book, idx, self.book_id);
+                        placed += 1;
+                    }
                 }
             }
 
-            // 缩略图：优先当前页附近，然后按顺序补齐，限额防止一次塞满队列
-            let mut budget = 12;
-            for k in 0..40usize {
-                for idx in [cur.wrapping_sub(k), cur + k] {
-                    if idx < total && !self.thumbs.contains_key(&idx) && budget > 0 {
-                        self.decoder.request_thumb(&book, idx, self.book_id);
-                        budget -= 1;
-                    }
-                }
-                if budget == 0 {
-                    break;
-                }
-            }
-            let mut placed = 0;
-            while self.thumb_index < total && placed < 8 {
-                if !self.thumbs.contains_key(&self.thumb_index) {
-                    self.decoder.request_thumb(&book, self.thumb_index, self.book_id);
-                    placed += 1;
-                }
-                self.thumb_index += 1;
-            }
-            if self.thumb_index >= total {
-                self.thumb_index = 0;
+            // 关键：解码 / 上传还在路上时主动定时叫醒主线程。
+            // 之前没有这一步：worker 解完后结果留在 channel 里，窗口没有新事件就
+            // 一直停在「载入中…」，直到用户动一下鼠标才突然出现——看起来像「扫描很久」。
+            let waiting_cur = !self.full.contains_key(&cur)
+                && !self.failed_full.contains(&cur)
+                && !self.pending_full.iter().any(|(i, _)| *i == cur);
+            let thumbs_waiting = self.thumb_win_valid && self.decoder.thumb_busy();
+            if waiting_cur || !self.pending_full.is_empty() || thumbs_waiting {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
         }
+    }
+
+    /// 真正生效的单页 / 双页：单张图打开的书强制单页，用户偏好本身不动
+    fn spread_on(&self) -> bool {
+        self.spread && !self.spread_off
     }
 
     pub fn ui(&mut self, root: &mut egui::Ui) -> Actions {
@@ -651,22 +1086,26 @@ impl Viewer {
             self.draw_nav(&painter, screen, &ctx, &mut actions);
             self.draw_drawer(&painter, screen, &ctx, &mut actions);
             self.draw_hud(&painter, screen);
+            self.draw_settings(&painter, screen, &ctx);
         }
         self.draw_recent(&painter, screen, &ctx, &mut actions);
         // 窗口按钮与标题任何状态下都要在（空状态也得能关窗）
         self.draw_titlebar(&painter, screen, &ctx, &mut actions);
+        // 右键菜单和首次设密码的弹窗盖在侧栏上
+        self.draw_lock_menu(&painter, screen, &ctx);
+        self.draw_pin_dialog(&painter, screen, &ctx);
 
-        // 空白处右键：在浅色 / 深色之间切换
+        // 空白处右键：在浅色 / 深色之间切换；密码设置 / 右键菜单 / 内联密码输入时归它们
         let pointer = ctx.input(|i| i.pointer.interact_pos());
         let right_click = ctx.input(|i| i.pointer.secondary_clicked());
-        if right_click {
+        if right_click && !self.modal_active() && self.vault_pin.is_none() {
             if let Some(q) = pointer {
                 let title = Rect::from_min_size(screen.min, Vec2::new(screen.width(), 38.0));
                 let bottom = Rect::from_min_max(
                     Pos2::new(screen.left(), screen.bottom() - (self.drawer.max(HANDLE_REST) + 34.0)),
                     screen.max,
                 );
-                let panel = if self.recent_open {
+                let panel = if self.recent_open || self.vault_open {
                     Rect::from_min_max(
                         Pos2::new(screen.left() + 4.0, screen.top() + 54.0),
                         Pos2::new(screen.left() + 232.0, screen.bottom() - 24.0),
@@ -685,6 +1124,17 @@ impl Viewer {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, actions: &mut Actions) {
+        // 密码设置弹窗 / 右键菜单 / 左栏内联密码输入时，翻页、快捷键、滚轮一律让路
+        if self.modal_active() || self.vault_pin.is_some() {
+            return;
+        }
+        // 设置面板开着时，画面上的翻页 / 拖拽都停掉，只留 Esc 收起
+        if self.settings_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.settings_open = false;
+            }
+            return;
+        }
         let (keys, scroll) = ctx.input(|i| {
             let mut k = Vec::new();
             for key in [
@@ -726,8 +1176,8 @@ impl Viewer {
         if self.book.is_some() && scroll.y.abs() > 1.0 {
             let hover = ctx.input(|i| i.pointer.hover_pos());
             let vp = ctx.input(|i| i.viewport_rect());
-            // 指针压在「最近打开」面板上时，滚轮归列表，不翻页
-            let over_recent = self.recent_open
+            // 指针压在左侧面板（最近打开 / 隐藏内容）上时，滚轮归列表，不翻页
+            let over_recent = (self.recent_open || self.vault_open)
                 && hover
                     .map(|q| {
                         q.x >= vp.left()
@@ -819,7 +1269,7 @@ impl Viewer {
                 ink,
                 Stroke::NONE,
             ));
-            if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
+            if hovered && !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
                 actions.goto = Some(if right_side {
                     self.current + 1
                 } else {
@@ -837,14 +1287,14 @@ impl Viewer {
         p.text(
             center - Vec2::new(0.0, 30.0),
             Align2::CENTER_CENTER,
-            "comic++",
+            "图+",
             FontId::proportional(34.0),
             self.ink(236),
         );
         p.text(
             center + Vec2::new(0.0, 12.0),
             Align2::CENTER_CENTER,
-            "把 zip / cbz / 7z 或图片文件夹拖进来",
+            "Pic+ · 把图片、sai / sai2 / sssp 画稿、zip / cbz / 7z 或文件夹拖进来",
             FontId::proportional(13.5),
             self.ink(120),
         );
@@ -879,7 +1329,7 @@ impl Viewer {
         p.text(
             btn.center(),
             Align2::CENTER_CENTER,
-            "打开漫画",
+            "打开图片",
             FontId::proportional(13.5),
             Color32::from_white_alpha(245),
         );
@@ -890,7 +1340,7 @@ impl Viewer {
             FontId::proportional(11.0),
             self.ink(70),
         );
-        if hovered && p.ctx().input(|i| i.pointer.primary_clicked()) {
+        if hovered && !self.modal_active() && p.ctx().input(|i| i.pointer.primary_clicked()) {
             actions.open_dialog = true;
         }
     }
@@ -904,6 +1354,15 @@ impl Viewer {
         actions: &mut Actions,
     ) {
         let pointer = ctx.input(|i| i.pointer.hover_pos());
+        // 左栏整条（标签 + 最近列表 + 下方的空白）都算「鼠标还在范围内」。
+        // 只有指针离开这条，点过条目后的自动渐隐才开始倒计时。
+        let left_strip = Rect::from_min_max(
+            Pos2::new(screen.left(), screen.top() + 20.0),
+            Pos2::new(screen.left() + 244.0, screen.bottom()),
+        );
+        let pointer_in_left = pointer
+            .map(|q| left_strip.contains(q))
+            .unwrap_or(false);
         let btn = Rect::from_center_size(
             Pos2::new(screen.left() + 30.0, screen.top() + 92.0),
             Vec2::splat(34.0),
@@ -943,17 +1402,22 @@ impl Viewer {
         let hovered = pointer.map(|q| btn.expand(5.0).contains(q)).unwrap_or(false);
         if self.demo && !self.demo_fired && self.demo_start.elapsed().as_secs_f32() > 0.7 {
             self.recent_open = true;
+            self.vault_open = false;
+            self.vault_pin = None;
         }
-        if hovered || self.recent_open {
+
+        // 两个常驻标签：时钟 = 最近打开，保险箱 = 隐藏内容。
+        // 两个图标一样大、并排；当前标签有圆底，另一个只在悬停时浮出来。
+        let clock_active = self.recent_open;
+        if hovered || clock_active {
             p.circle_filled(btn.center(), 17.0, self.plate(210));
             p.circle_stroke(
                 btn.center(),
                 17.0,
-                Stroke::new(1.0, self.ink(if self.recent_open { 46 } else { 28 })),
+                Stroke::new(1.0, self.ink(if clock_active { 46 } else { 28 })),
             );
         }
-        // 时钟指针
-        let col = self.ink(if hovered || self.recent_open { 210 } else { 105 });
+        let col = self.ink(if hovered || clock_active { 210 } else { 105 });
         p.circle_stroke(btn.center(), 8.0, Stroke::new(1.2, col));
         p.line_segment(
             [btn.center(), btn.center() + Vec2::new(0.0, -6.0)],
@@ -964,15 +1428,65 @@ impl Viewer {
             Stroke::new(1.2, col),
         );
 
-        if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
-            self.recent_open = !self.recent_open;
+        let vault_btn = Rect::from_center_size(
+            btn.center() + Vec2::new(40.0, 0.0),
+            Vec2::splat(34.0),
+        );
+        let vault_hover = pointer
+            .map(|q| vault_btn.expand(5.0).contains(q))
+            .unwrap_or(false);
+        let vault_active = self.vault_open;
+        if vault_hover || vault_active {
+            p.circle_filled(vault_btn.center(), 17.0, self.plate(210));
+            p.circle_stroke(
+                vault_btn.center(),
+                17.0,
+                Stroke::new(1.0, self.ink(if vault_active { 46 } else { 28 })),
+            );
+        }
+        draw_safe(
+            p,
+            vault_btn.center(),
+            self.ink(if vault_hover || vault_active { 220 } else { 105 }),
+            1.2,
+        );
+
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        if hovered && !self.modal_active() && clicked {
             if self.recent_open {
+                self.recent_open = false;
+                self.promote_pending();
+            } else {
+                if self.vault_open {
+                    self.close_vault();
+                }
+                self.recent_open = true;
                 self.recent_fade = 1.0;
                 self.recent_hold = 0.0;
                 self.recent_wait = None;
                 self.recent_closing = false;
                 self.recent_active = None;
             }
+        }
+        if vault_hover && !self.modal_active() && clicked {
+            if self.vault_open {
+                self.close_vault();
+            } else {
+                if self.recent_open {
+                    self.promote_pending();
+                    self.recent_open = false;
+                    self.recent_active = None;
+                    self.recent_wait = None;
+                    self.recent_closing = false;
+                    self.recent_fade = 1.0;
+                }
+                self.request_vault();
+            }
+        }
+        if self.vault_open {
+            // 隐藏内容是同一个左栏里的第二个标签，不是盖在画面上的弹层
+            self.draw_vault(p, screen, ctx, actions);
+            return;
         }
         if !self.recent_open {
             // 面板收起来之后才动顺序，开着的时候列表是定住的
@@ -989,26 +1503,39 @@ impl Viewer {
             }
         }
         if self.recent_closing {
-            ctx.request_repaint();
-            self.recent_fade -= dt / 0.22;
-            if self.recent_fade <= 0.0 {
-                self.recent_fade = 0.0;
+            if pointer_in_left {
+                // 正渐隐时又把鼠标移回左栏：取消收起，重新给 1 秒缓冲
                 self.recent_closing = false;
-                self.recent_open = false;
-                self.recent_active = None;
-                return;
+                self.recent_fade = 1.0;
+                self.recent_hold = 1.0;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint();
+                self.recent_fade -= dt / 0.22;
+                if self.recent_fade <= 0.0 {
+                    self.recent_fade = 0.0;
+                    self.recent_closing = false;
+                    self.recent_open = false;
+                    self.recent_active = None;
+                    return;
+                }
             }
         } else if self.recent_hold > 0.0 {
-            ctx.request_repaint();
-            self.recent_hold = (self.recent_hold - dt).max(0.0);
-            if self.recent_hold <= 0.0 {
-                self.recent_closing = true;
+            if pointer_in_left {
+                // 鼠标还在左栏里：不倒计时，列表保持展开
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint();
+                self.recent_hold = (self.recent_hold - dt).max(0.0);
+                if self.recent_hold <= 0.0 {
+                    self.recent_closing = true;
+                }
             }
         }
 
         if self.recent.is_empty() {
             p.text(
-                btn.center() + Vec2::new(58.0, 2.0),
+                Pos2::new(btn.center().x + 40.0, btn.bottom() + 24.0),
                 Align2::CENTER_CENTER,
                 "打开过的文件会留在这里",
                 FontId::proportional(11.0),
@@ -1036,13 +1563,14 @@ impl Viewer {
             Pos2::new(screen.left() + 240.0, list_bottom),
         );
         let inside = pointer.map(|q| panel.contains(q)).unwrap_or(false);
-        if inside {
+        let blocked = self.modal_active();
+        if inside && !blocked {
             let delta = ctx.input(|i| i.smooth_scroll_delta.y);
             if delta.abs() > 0.1 {
                 self.recent_target -= delta;
             }
         }
-        if ctx.input(|i| i.pointer.primary_pressed()) {
+        if !blocked && ctx.input(|i| i.pointer.primary_pressed()) {
             if let Some(q) = pointer.filter(|q| panel.contains(*q)) {
                 self.recent_drag = Some((q.y, self.recent_scroll));
                 self.recent_dragged = false;
@@ -1087,6 +1615,7 @@ impl Viewer {
         let p = &pa.with_clip_rect(list);
         let mut y = list_top - self.recent_scroll;
         let mut clicked: Option<PathBuf> = None;
+        let mut need_covers: Vec<PathBuf> = Vec::new();
         if self.demo && !self.demo_fired && self.demo_start.elapsed().as_secs_f32() > 1.6 {
             self.demo_fired = true;
             clicked = self.recent.iter().nth(1).map(|i| i.path.clone());
@@ -1096,6 +1625,10 @@ impl Viewer {
                 Pos2::new(screen.left() + 12.0, y),
                 Vec2::new(row_w, row_h - 6.0),
             );
+            // 封面是面板真打开、这一行真看得见时才排队解：启动时不碰任何大图
+            if item.cover.is_none() && row.bottom() > list.top() && row.top() < list.bottom() {
+                need_covers.push(item.path.clone());
+            }
             let cover = Rect::from_min_size(
                 Pos2::new(row.left() + 4.0, row.top() + 4.0),
                 Vec2::new(cover_w, cover_h),
@@ -1169,10 +1702,24 @@ impl Viewer {
                 FontId::proportional(11.0),
                 self.ink(if hot || active || current { 230 } else { 165 }),
             );
-            if hot && !self.recent_dragged && ctx.input(|i| i.pointer.primary_clicked()) {
+            if hot && !self.recent_dragged && !blocked && ctx.input(|i| i.pointer.primary_clicked()) {
                 clicked = Some(item.path.clone());
             }
+            // 封面右键：弹「锁定」菜单；这时右键只归菜单，不去切主题
+            if hot && !blocked && ctx.input(|i| i.pointer.secondary_clicked()) {
+                if let Some(q) = pointer {
+                    self.lock_menu = Some(LockMenu {
+                        path: item.path.clone(),
+                        pos: q,
+                        unlock: false,
+                        fresh: true,
+                    });
+                }
+            }
             y += row_h;
+        }
+        for path in need_covers {
+            self.request_cover(&path);
         }
         if let Some(path) = clicked {
             let same = self.book.as_ref().map(|b| b.path == path).unwrap_or(false);
@@ -1191,6 +1738,679 @@ impl Viewer {
         }
     }
 
+    /// 小锁的隐藏内容页：左边时钟旁边的保险箱点开就到这儿。
+    /// 页面底下压着一层暗幕，普通列表、翻页都不会被误触。
+    /// 隐藏内容标签页：和「最近打开」共用左栏，由时间 / 抽屉两个图标切换。
+    /// 不再压暗整个画面，也不再从中间弹出来；密码输入直接在左栏里完成。
+    fn draw_vault(
+        &mut self,
+        p: &egui::Painter,
+        screen: Rect,
+        ctx: &egui::Context,
+        actions: &mut Actions,
+    ) {
+        let left = screen.left();
+        let panel = Rect::from_min_max(
+            Pos2::new(left + 2.0, screen.top() + 111.0),
+            Pos2::new(left + 240.0, screen.bottom() - 16.0),
+        );
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+
+        // Esc 收起抽屉；右键菜单开着时先让菜单自己处理
+        if self.lock_menu.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_vault();
+            return;
+        }
+
+        if !self.vault_unlocked {
+            self.draw_vault_unlock(p, panel, ctx);
+            return;
+        }
+
+        // 解锁后：标题 + 列表。封面是进标签页时才解的，没到之前慢点刷。
+        if self.locked.iter().any(|r| r.cover.is_none()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let header_y = panel.top() + 16.0;
+        draw_safe(
+            p,
+            Pos2::new(panel.left() + 18.0, header_y),
+            self.ink(190),
+            1.0,
+        );
+        p.text(
+            Pos2::new(panel.left() + 34.0, header_y),
+            Align2::LEFT_CENTER,
+            "隐藏内容",
+            FontId::proportional(12.5),
+            self.ink(215),
+        );
+        let subtitle = if self.locked.is_empty() {
+            "0 项 · 右键封面锁定".to_string()
+        } else {
+            format!("{} 项 · 右键解除锁定", self.locked.len())
+        };
+        p.text(
+            Pos2::new(panel.left() + 34.0, header_y + 16.0),
+            Align2::LEFT_CENTER,
+            subtitle,
+            FontId::proportional(9.5),
+            self.ink(100),
+        );
+        if self.lock_hash.is_some() {
+            let lock_btn = Rect::from_min_size(
+                Pos2::new(panel.right() - 42.0, header_y - 10.0),
+                Vec2::new(34.0, 20.0),
+            );
+            let lock_hot = pointer.map(|q| lock_btn.contains(q)).unwrap_or(false);
+            if lock_hot {
+                p.rect_filled(lock_btn, 5.0, self.plate(210));
+            }
+            p.rect_stroke(
+                lock_btn.shrink(0.5),
+                5.0,
+                Stroke::new(1.0, self.ink(if lock_hot { 42 } else { 30 })),
+                StrokeKind::Inside,
+            );
+            p.text(
+                lock_btn.center(),
+                Align2::CENTER_CENTER,
+                "锁定",
+                FontId::proportional(9.5),
+                self.ink(if lock_hot { 210 } else { 135 }),
+            );
+            if lock_hot && ctx.input(|i| i.pointer.primary_clicked()) {
+                self.relock_vault();
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        let list = Rect::from_min_max(
+            Pos2::new(panel.left() + 6.0, header_y + 30.0),
+            Pos2::new(panel.right() - 6.0, panel.bottom()),
+        );
+        let row_h = RECENT_ROW_H;
+        let row_w = 210.0;
+        let cover_w = 62.0;
+        let cover_h = 76.0;
+        let content_h = self.locked.len() as f32 * row_h;
+        let max_scroll = (content_h - list.height()).max(0.0);
+
+        let inside = pointer.map(|q| panel.contains(q)).unwrap_or(false);
+        if inside && self.lock_menu.is_none() {
+            let delta = ctx.input(|i| i.smooth_scroll_delta.y);
+            if delta.abs() > 0.1 {
+                self.vault_scroll -= delta;
+            }
+        }
+        self.vault_scroll = self.vault_scroll.clamp(0.0, max_scroll);
+
+        let mut open_path: Option<PathBuf> = None;
+        let mut unlock: Option<(PathBuf, Pos2)> = None;
+        let mut need_covers: Vec<PathBuf> = Vec::new();
+        {
+            let pa = &p.with_clip_rect(list);
+            let mut y = list.top() + 2.0 - self.vault_scroll;
+            for item in &self.locked {
+                let row = Rect::from_min_size(
+                    Pos2::new(left + 12.0, y),
+                    Vec2::new(row_w, row_h - 6.0),
+                );
+                if item.cover.is_none() && row.bottom() > list.top() && row.top() < list.bottom() {
+                    need_covers.push(item.path.clone());
+                }
+                let cover = Rect::from_min_size(
+                    Pos2::new(row.left() + 4.0, row.top() + 4.0),
+                    Vec2::new(cover_w, cover_h),
+                );
+                let hot = pointer.map(|q| row.contains(q)).unwrap_or(false);
+                if hot {
+                    pa.rect_filled(row, 7.0, self.veil(12));
+                }
+                let aspect = item
+                    .cover
+                    .as_ref()
+                    .map(|t| {
+                        let s = t.size_vec2();
+                        if s.y > 0.0 {
+                            s.x / s.y
+                        } else {
+                            0.72
+                        }
+                    })
+                    .unwrap_or(0.72);
+                let fit = if item.cover.is_some() {
+                    fit_in(cover, aspect)
+                } else {
+                    cover
+                };
+                if let Some(tex) = &item.cover {
+                    soft_shadow(
+                        pa,
+                        fit,
+                        0.0,
+                        Vec2::new(0.0, 2.0),
+                        10.0,
+                        if self.is_light() { 46 } else { 110 },
+                    );
+                    rounded_image(
+                        pa,
+                        tex.id(),
+                        fit,
+                        3.0,
+                        Color32::from_white_alpha(if self.is_light() { 255 } else { 224 }),
+                    );
+                } else {
+                    pa.rect_filled(cover, 0.0, self.veil(14));
+                    pa.text(
+                        cover.center(),
+                        Align2::CENTER_CENTER,
+                        "载入…",
+                        FontId::proportional(9.5),
+                        self.ink(85),
+                    );
+                }
+                let tx = cover.right() + 10.0;
+                pa.text(
+                    Pos2::new(tx, row.top() + 18.0),
+                    Align2::LEFT_CENTER,
+                    item.kind,
+                    FontId::proportional(9.5),
+                    self.ink(125),
+                );
+                pa.text(
+                    Pos2::new(tx, row.top() + 40.0),
+                    Align2::LEFT_CENTER,
+                    short_name(&item.title, 15),
+                    FontId::proportional(11.0),
+                    self.ink(if hot { 230 } else { 165 }),
+                );
+                if hot && self.lock_menu.is_none() && ctx.input(|i| i.pointer.primary_clicked()) {
+                    open_path = Some(item.path.clone());
+                }
+                if hot && self.lock_menu.is_none() && ctx.input(|i| i.pointer.secondary_clicked()) {
+                    if let Some(q) = pointer {
+                        unlock = Some((item.path.clone(), q));
+                    }
+                }
+                y += row_h;
+            }
+            if self.locked.is_empty() {
+                pa.text(
+                    Pos2::new(panel.center().x, panel.center().y - 12.0),
+                    Align2::CENTER_CENTER,
+                    "抽屉里还没有东西",
+                    FontId::proportional(12.0),
+                    self.ink(110),
+                );
+                pa.text(
+                    Pos2::new(panel.center().x, panel.center().y + 8.0),
+                    Align2::CENTER_CENTER,
+                    "右键「最近打开」的封面 → 锁定",
+                    FontId::proportional(10.0),
+                    self.ink(90),
+                );
+            }
+        }
+        for path in need_covers {
+            self.request_cover(&path);
+        }
+        if let Some((path, pos)) = unlock {
+            self.lock_menu = Some(LockMenu {
+                path,
+                pos,
+                unlock: true,
+                fresh: true,
+            });
+        }
+        if let Some(path) = open_path {
+            self.close_vault();
+            actions.open_path = Some(path);
+        }
+    }
+
+    /// 隐藏内容标签页的密码输入：在左栏里直接画四个数字格，不压暗、不居中弹窗。
+    fn draw_vault_unlock(&mut self, p: &egui::Painter, panel: Rect, ctx: &egui::Context) {
+        let card = Rect::from_min_size(
+            Pos2::new(panel.left() + 8.0, panel.top() + 8.0),
+            Vec2::new(224.0, 206.0),
+        );
+        soft_shadow(
+            p,
+            card,
+            4.0,
+            Vec2::new(0.0, 8.0),
+            24.0,
+            if self.is_light() { 46 } else { 120 },
+        );
+        p.rect_filled(card, 12.0, self.plate(if self.is_light() { 250 } else { 240 }));
+        p.rect_stroke(
+            card,
+            12.0,
+            Stroke::new(1.0, self.ink(if self.is_light() { 24 } else { 20 })),
+            StrokeKind::Inside,
+        );
+
+        draw_safe(
+            p,
+            Pos2::new(card.left() + 18.0, card.top() + 24.0),
+            self.ink(220),
+            1.1,
+        );
+        p.text(
+            Pos2::new(card.left() + 34.0, card.top() + 24.0),
+            Align2::LEFT_CENTER,
+            "隐藏内容",
+            FontId::proportional(13.0),
+            self.ink(230),
+        );
+        p.text(
+            Pos2::new(card.center().x, card.top() + 48.0),
+            Align2::CENTER_CENTER,
+            "输入 4 位密码",
+            FontId::proportional(10.5),
+            self.ink(115),
+        );
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        let close = Rect::from_center_size(
+            Pos2::new(card.right() - 18.0, card.top() + 18.0),
+            Vec2::splat(24.0),
+        );
+        let close_hot = pointer.map(|q| close.expand(3.0).contains(q)).unwrap_or(false);
+        if close_hot {
+            p.circle_filled(close.center(), 11.0, self.veil(22));
+        }
+        let cc = self.ink(if close_hot { 225 } else { 145 });
+        p.line_segment(
+            [
+                close.center() + Vec2::new(-4.0, -4.0),
+                close.center() + Vec2::new(4.0, 4.0),
+            ],
+            Stroke::new(1.2, cc),
+        );
+        p.line_segment(
+            [
+                close.center() + Vec2::new(4.0, -4.0),
+                close.center() + Vec2::new(-4.0, 4.0),
+            ],
+            Stroke::new(1.2, cc),
+        );
+        if close_hot && clicked {
+            self.close_vault();
+            return;
+        }
+
+        if self.vault_pin.is_none() {
+            self.vault_pin = Some(PinDialog {
+                target: None,
+                setting: false,
+                digits: String::new(),
+                error: false,
+            });
+        }
+        let Some(mut dlg) = self.vault_pin.take() else { return };
+        let (mut submit, cancel) = pin_dialog_events(&mut dlg, ctx);
+        if cancel {
+            self.close_vault();
+            return;
+        }
+
+        // 四个数字格：数字只画圆点
+        let box_w = 34.0;
+        let box_h = 42.0;
+        let gap = 8.0;
+        let total = box_w * 4.0 + gap * 3.0;
+        let x0 = card.center().x - total * 0.5;
+        let y = card.top() + 62.0;
+        for i in 0..4 {
+            let r = Rect::from_min_size(
+                Pos2::new(x0 + i as f32 * (box_w + gap), y),
+                Vec2::new(box_w, box_h),
+            );
+            p.rect_filled(r, 7.0, self.veil(8));
+            p.rect_stroke(
+                r,
+                7.0,
+                Stroke::new(
+                    1.0,
+                    self.ink(if dlg.error {
+                        90
+                    } else if i < dlg.digits.len() {
+                        120
+                    } else {
+                        40
+                    }),
+                ),
+                StrokeKind::Inside,
+            );
+            if i < dlg.digits.len() {
+                p.circle_filled(
+                    r.center(),
+                    4.8,
+                    if dlg.error {
+                        Color32::from_rgb(226, 96, 96)
+                    } else {
+                        self.ink(200)
+                    },
+                );
+            }
+        }
+        if dlg.error {
+            p.text(
+                Pos2::new(card.center().x, y + box_h + 14.0),
+                Align2::CENTER_CENTER,
+                "密码不对，再试一次",
+                FontId::proportional(9.5),
+                Color32::from_rgb(226, 96, 96),
+            );
+        } else {
+            p.text(
+                Pos2::new(card.center().x, y + box_h + 14.0),
+                Align2::CENTER_CENTER,
+                "输入后按 Enter",
+                FontId::proportional(9.0),
+                self.ink(85),
+            );
+        }
+
+        let ok = Rect::from_center_size(
+            Pos2::new(card.center().x, card.bottom() - 30.0),
+            Vec2::new(96.0, 30.0),
+        );
+        let ok_hot = pointer.map(|q| ok.contains(q)).unwrap_or(false);
+        p.rect_filled(
+            ok,
+            9.0,
+            if ok_hot {
+                Color32::from_rgb(106, 104, 240)
+            } else {
+                Color32::from_rgb(92, 90, 226)
+            },
+        );
+        p.text(
+            ok.center(),
+            Align2::CENTER_CENTER,
+            "进入",
+            FontId::proportional(12.0),
+            Color32::from_white_alpha(245),
+        );
+        if clicked && ok_hot {
+            submit = true;
+        }
+
+        if submit {
+            if dlg.digits.len() != 4 {
+                dlg.error = true;
+            } else if self.pin_matches(&dlg.digits) {
+                self.vault_unlocked = true;
+                self.vault_scroll = 0.0;
+                self.vault_pin = None;
+                return;
+            } else {
+                dlg.error = true;
+                dlg.digits.clear();
+            }
+        }
+        self.vault_pin = Some(dlg);
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
+    /// 封面上的右键小菜单：锁定 / 解除锁定
+    fn draw_lock_menu(&mut self, p: &egui::Painter, screen: Rect, ctx: &egui::Context) {
+        let Some(mut menu) = self.lock_menu.take() else { return };
+        let fresh = menu.fresh;
+        menu.fresh = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        let label = if menu.unlock { "解除锁定" } else { "锁定" };
+        let w = 104.0;
+        let h = 34.0;
+        let r = Rect::from_min_size(
+            Pos2::new(
+                (menu.pos.x + 8.0).min(screen.right() - w - 8.0).max(screen.left() + 8.0),
+                (menu.pos.y + 8.0).min(screen.bottom() - h - 8.0).max(screen.top() + 8.0),
+            ),
+            Vec2::new(w, h),
+        );
+        soft_shadow(
+            p,
+            r,
+            2.0,
+            Vec2::new(0.0, 4.0),
+            18.0,
+            if self.is_light() { 46 } else { 120 },
+        );
+        p.rect_filled(r, 8.0, self.plate(if self.is_light() { 248 } else { 238 }));
+        p.rect_stroke(r, 8.0, Stroke::new(1.0, self.ink(24)), StrokeKind::Inside);
+
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let hot = pointer.map(|q| r.contains(q)).unwrap_or(false);
+        if hot {
+            p.rect_filled(r.shrink(4.0), 6.0, self.veil(24));
+        }
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            self.ink(if hot { 235 } else { 185 }),
+        );
+
+        // 弹出来的那一帧：只画，不判点击。右键的 "clicked" 要到下一帧才归零
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        let right = ctx.input(|i| i.pointer.secondary_clicked());
+        match lock_menu_input(fresh, clicked, right, hot) {
+            LockMenuInput::Keep => self.lock_menu = Some(menu),
+            LockMenuInput::Dismiss => {}
+            LockMenuInput::Act => {
+                if menu.unlock {
+                    self.unlock_item(&menu.path);
+                } else if self.lock_hash.is_some() {
+                    self.lock_item(&menu.path);
+                } else {
+                    self.pin = Some(PinDialog {
+                        target: Some(menu.path.clone()),
+                        setting: true,
+                        digits: String::new(),
+                        error: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// 4 位安全锁密码弹窗：首次设置，或者进小锁页面前输入
+    fn draw_pin_dialog(&mut self, p: &egui::Painter, screen: Rect, ctx: &egui::Context) {
+        let Some(mut dlg) = self.pin.take() else { return };
+        let (mut submit, mut cancel) = pin_dialog_events(&mut dlg, ctx);
+
+        p.rect_filled(
+            screen,
+            0.0,
+            Color32::from_black_alpha(if self.is_light() { 70 } else { 110 }),
+        );
+        let panel = Rect::from_center_size(screen.center(), Vec2::new(368.0, 238.0));
+        soft_shadow(
+            p,
+            panel,
+            5.0,
+            Vec2::new(0.0, 12.0),
+            40.0,
+            if self.is_light() { 56 } else { 140 },
+        );
+        p.rect_filled(panel, 14.0, self.plate(if self.is_light() { 250 } else { 240 }));
+        p.rect_stroke(
+            panel,
+            14.0,
+            Stroke::new(1.0, self.ink(if self.is_light() { 26 } else { 20 })),
+            StrokeKind::Inside,
+        );
+        let title = if dlg.setting {
+            "设置安全锁"
+        } else {
+            "安全锁"
+        };
+        p.text(
+            Pos2::new(panel.center().x, panel.top() + 34.0),
+            Align2::CENTER_CENTER,
+            title,
+            FontId::proportional(16.0),
+            self.ink(235),
+        );
+        p.text(
+            Pos2::new(panel.center().x, panel.top() + 58.0),
+            Align2::CENTER_CENTER,
+            if dlg.setting {
+                "输入 4 位数字密码，之后锁定内容都会收进小锁"
+            } else {
+                "输入 4 位数字密码，进入隐藏内容"
+            },
+            FontId::proportional(11.0),
+            self.ink(120),
+        );
+        if dlg.setting {
+            if let Some(t) = &dlg.target {
+                let name = t
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled");
+                p.text(
+                    Pos2::new(panel.center().x, panel.top() + 78.0),
+                    Align2::CENTER_CENTER,
+                    format!("将锁定：{}", short_name(name, 28)),
+                    FontId::proportional(10.5),
+                    self.ink(150),
+                );
+            }
+        }
+
+        // 四个数字格：数字只画成圆点，旁边的人看不出按了什么
+        let box_w = 46.0;
+        let box_h = 52.0;
+        let gap = 12.0;
+        let total = box_w * 4.0 + gap * 3.0;
+        let y = panel.top() + 96.0;
+        let x0 = panel.center().x - total * 0.5;
+        for i in 0..4 {
+            let r = Rect::from_min_size(Pos2::new(x0 + i as f32 * (box_w + gap), y), Vec2::new(box_w, box_h));
+            p.rect_filled(r, 8.0, self.veil(8));
+            p.rect_stroke(
+                r,
+                8.0,
+                Stroke::new(
+                    1.0,
+                    self.ink(if dlg.error { 90 } else if i < dlg.digits.len() { 120 } else { 40 }),
+                ),
+                StrokeKind::Inside,
+            );
+            if i < dlg.digits.len() {
+                p.circle_filled(
+                    r.center(),
+                    5.5,
+                    if dlg.error {
+                        Color32::from_rgb(226, 96, 96)
+                    } else {
+                        self.ink(200)
+                    },
+                );
+            }
+        }
+
+        // 错误提示 / 提示文字
+        if dlg.error {
+            p.text(
+                Pos2::new(panel.center().x, y + box_h + 16.0),
+                Align2::CENTER_CENTER,
+                if dlg.setting {
+                    "请输入完整的 4 位数字"
+                } else {
+                    "密码不对，再试一次"
+                },
+                FontId::proportional(10.5),
+                Color32::from_rgb(226, 96, 96),
+            );
+        }
+
+        // 取消 / 确定
+        let btn_y = panel.bottom() - 38.0;
+        let cancel_r = Rect::from_center_size(
+            Pos2::new(panel.center().x - 58.0, btn_y),
+            Vec2::new(104.0, 32.0),
+        );
+        let ok_r = Rect::from_center_size(
+            Pos2::new(panel.center().x + 58.0, btn_y),
+            Vec2::new(104.0, 32.0),
+        );
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let cancel_hot = pointer.map(|q| cancel_r.contains(q)).unwrap_or(false);
+        let ok_hot = pointer.map(|q| ok_r.contains(q)).unwrap_or(false);
+        p.rect_filled(cancel_r, 9.0, self.veil(if cancel_hot { 20 } else { 10 }));
+        p.rect_stroke(
+            cancel_r,
+            9.0,
+            Stroke::new(1.0, self.ink(22)),
+            StrokeKind::Inside,
+        );
+        p.text(
+            cancel_r.center(),
+            Align2::CENTER_CENTER,
+            "取消",
+            FontId::proportional(12.0),
+            self.ink(if cancel_hot { 220 } else { 150 }),
+        );
+        p.rect_filled(
+            ok_r,
+            9.0,
+            if ok_hot {
+                Color32::from_rgb(106, 104, 240)
+            } else {
+                Color32::from_rgb(92, 90, 226)
+            },
+        );
+        p.text(
+            ok_r.center(),
+            Align2::CENTER_CENTER,
+            if dlg.setting { "设置" } else { "进入" },
+            FontId::proportional(12.0),
+            Color32::from_white_alpha(245),
+        );
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        if clicked && cancel_hot {
+            cancel = true;
+        }
+        if clicked && ok_hot {
+            submit = true;
+        }
+        if cancel {
+            return;
+        }
+        if submit {
+            if dlg.digits.len() != 4 {
+                dlg.error = true;
+            } else if dlg.setting {
+                let salt = self.lock_salt.clone();
+                self.lock_hash = Some(pin_hash(&salt, &dlg.digits));
+                if let Some(t) = dlg.target.clone() {
+                    self.lock_item(&t);
+                }
+                self.store_lock();
+                return;
+            } else if self.pin_matches(&dlg.digits) {
+                self.enter_vault();
+                return;
+            } else {
+                dlg.error = true;
+                dlg.digits.clear();
+            }
+        }
+        self.pin = Some(dlg);
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
+
     fn draw_page(&mut self, p: &egui::Painter, screen: Rect, ctx: &egui::Context) {
         self.page_rect = None;
         self.page_rect2 = None;
@@ -1203,7 +2423,7 @@ impl Viewer {
         let mid_y = screen.top() + 52.0 + avail.y * 0.5;
 
         // 双页模式：当前页和下一页并排；最后一页只剩一张，就照单页居中
-        let two = self.spread && self.total() > 1 && self.current + 1 < self.total();
+        let two = self.spread_on() && self.total() > 1 && self.current + 1 < self.total();
         if two {
             let a = self.current;
             let b = self.current + 1;
@@ -1309,10 +2529,15 @@ impl Viewer {
         }
 
         let Some(tex) = self.full.get(&self.current) else {
+            let msg = if self.failed_full.contains(&self.current) {
+                format!("第 {} / {} 页 · 无法解码", self.current + 1, self.total())
+            } else {
+                format!("第 {} / {} 页 · 载入中…", self.current + 1, self.total())
+            };
             p.text(
                 screen.center(),
                 Align2::CENTER_CENTER,
-                format!("第 {} / {} 页 · 载入中…", self.current + 1, self.total()),
+                msg,
                 FontId::proportional(14.0),
                 self.ink(120),
             );
@@ -1351,6 +2576,13 @@ impl Viewer {
 
     /// 双页模式下按住一张拖：它跟手走，对面那张缩着让路；松手时拖够了就换过去
     fn update_spread_drag(&mut self, ctx: &egui::Context, travel: f32) {
+        // 设置面板开着时画面不接任何拖拽，免得点面板顺带把画拖走
+        if self.settings_open {
+            self.spread_drag = None;
+            self.raw_press = false;
+            self.raw_release = false;
+            return;
+        }
         // 指针优先用 winit 直接喂进来的那份；--demo-drag 时只用演示脚本那一份，
         // 真正的鼠标点击（egui 自己也会收到）不许插手，否则一轮都跑不干净
         let pointer = self.raw_pos.or_else(|| ctx.input(|i| i.pointer.interact_pos()));
@@ -1363,7 +2595,7 @@ impl Viewer {
         let released = self.raw_release || egui_release;
         self.raw_press = false;
         self.raw_release = false;
-        if !self.spread {
+        if !self.spread_on() {
             self.spread_drag = None;
             if pressed {
                 self.drag_log("press but not spread");
@@ -1586,16 +2818,34 @@ impl Viewer {
         let mode_rect = self.draw_mode_toggle(p, screen, ctx);
 
         // 标题：淡淡的居中一行，不抢画面
+        // 文件夹/单图序列里标题跟随当前页的文件名（不同格式混排时能看到 .tif / .psd 切换），
+        // 压缩包仍显示包名
         let title = if let Some(book) = &self.book {
-            if self.spread && self.total() > 1 && self.current + 1 < self.total() {
+            let total = self.total();
+            let show_page_name = book.kind == crate::book::BookKind::Dir;
+            if self.spread_on() && total > 1 && self.current + 1 < total {
                 let a = self.current + 1;
                 let b = self.current + 2;
-                format!("{}   {}–{} / {}", book.title, a, b, self.total())
+                let name = if show_page_name {
+                    format!(
+                        "{} · {}",
+                        short_name(&page_display_name(book, self.current), 24),
+                        short_name(&page_display_name(book, self.current + 1), 24)
+                    )
+                } else {
+                    book.title.clone()
+                };
+                format!("{}   {}–{} / {}", name, a, b, total)
             } else {
-                format!("{}   {} / {}", book.title, self.current + 1, self.total())
+                let name = if show_page_name {
+                    page_display_name(book, self.current)
+                } else {
+                    book.title.clone()
+                };
+                format!("{}   {} / {}", name, self.current + 1, total)
             }
         } else {
-            "comic++".to_string()
+            "图+".to_string()
         };
         p.text(
             Pos2::new(screen.center().x, bar.center().y + 2.0),
@@ -1613,7 +2863,7 @@ impl Viewer {
                 buttons_rect.contains(q) || mode_rect.contains(q) || q.y < screen.top() + 6.0
             })
             .unwrap_or(false);
-        if in_bar && !on_buttons && started {
+        if in_bar && !on_buttons && started && !self.modal_active() {
             actions.drag = true;
         }
     }
@@ -1636,9 +2886,10 @@ impl Viewer {
         if t > 0.01 {
             p.rect_filled(r, 7.0, self.veil((t * 26.0) as u8));
         }
+        let two = self.spread_on();
         let c = r.center();
-        let ink = self.ink(if self.spread { 210 } else { 175 });
-        if self.spread {
+        let ink = self.ink(if two { 210 } else { 175 });
+        if two {
             for dx in [-6.0f32, 4.0] {
                 p.rect_stroke(
                     Rect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(7.5, 12.5)),
@@ -1655,8 +2906,10 @@ impl Viewer {
                 StrokeKind::Inside,
             );
         }
-        if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
-            self.spread = !self.spread;
+        if hovered && !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
+            // 手动点过就以用户为准：单张图也允许临时铺双页
+            self.spread = !self.spread_on();
+            self.spread_off = false;
             self.spread_drag = None;
             // 切回单页就把对调状态收回去，下次进来还是正常顺序（动画藏着走完，不跳）
             if !self.spread {
@@ -1704,7 +2957,7 @@ impl Viewer {
                     FontId::proportional(8.5),
                     Color32::from_black_alpha(180),
                 );
-                if ctx.input(|i| i.pointer.primary_clicked()) {
+                if ctx.input(|i| i.pointer.primary_clicked()) && !self.modal_active() {
                     match i {
                         0 => actions.close = true,
                         1 => actions.minimize = true,
@@ -1773,7 +3026,7 @@ impl Viewer {
                     p.line_segment([c + Vec2::new(5.0, -5.0), c + Vec2::new(-5.0, 5.0)], Stroke::new(1.0, ink));
                 }
             }
-            if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
+            if hovered && ctx.input(|i| i.pointer.primary_clicked()) && !self.modal_active() {
                 match i {
                     0 => actions.minimize = true,
                     1 => actions.maximize = true,
@@ -1794,6 +3047,17 @@ impl Viewer {
         let max = (screen.height() - 250.0)
             .min(screen.height() * 0.72)
             .max(0.0);
+        // 窗口从大变小（最大化还原、换到小屏）时，抽屉高度必须跟着收回来，
+        // 否则把手会被顶到窗口外面、画面被挤成顶上一条 —— 每一帧都夹一次，别等拖拽。
+        // 最小化时高度是 0，这时不夹，免得把用户拉开的抽屉又收回去了。
+        if max > 0.0 {
+            if self.drawer > max {
+                self.drawer = max;
+            }
+            if self.drawer_target > max {
+                self.drawer_target = max;
+            }
+        }
         let handle_bottom = screen.bottom() - self.drawer.max(HANDLE_REST);
         let hw = (screen.width() * 0.13).clamp(60.0, 150.0);
         let hit = Rect::from_center_size(
@@ -1805,7 +3069,7 @@ impl Viewer {
         let released = ctx.input(|i| i.pointer.primary_released());
         let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
 
-        if in_hit && dbl {
+        if in_hit && !self.modal_active() && dbl {
             // 双击：一把推到默认高度，或者直接收回去
             self.drawer_drag = false;
             self.recent_open = false;
@@ -1814,7 +3078,7 @@ impl Viewer {
             } else {
                 (max * 0.55).max(DRAWER_MIN + 40.0)
             };
-        } else if in_hit && pressed {
+        } else if in_hit && !self.modal_active() && pressed {
             self.drawer_drag = true;
             self.recent_open = false;
             self.drawer_grab = pointer.map(|q| q.y - handle_bottom).unwrap_or(0.0);
@@ -1868,6 +3132,8 @@ impl Viewer {
         p.rect_filled(handle, 3.0, bar);
 
         if total == 0 || self.drawer < DRAWER_MIN {
+            // 抽屉收着就一张缩略图都不用解：85 张几百 MB 的 TIFF 就是这么把机器按住的
+            self.thumb_win_valid = false;
             return;
         }
         let pointer = ctx.input(|i| i.pointer.hover_pos());
@@ -1885,6 +3151,7 @@ impl Viewer {
             Pos2::new(screen.right() - 24.0, screen.bottom() - 26.0),
         );
         if rect.height() < 6.0 {
+            self.thumb_win_valid = false;
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
             return;
         }
@@ -1910,6 +3177,7 @@ impl Viewer {
             let gap = THUMB_GAP;
             let mut x = strip.left() - self.strip_scroll;
             let mut hovered_idx = None;
+            let mut vis: Option<(usize, usize)> = None;
             for idx in 0..total {
                 let aspect = self
                     .thumbs
@@ -1928,6 +3196,10 @@ impl Viewer {
                 if r0.left() > clip.right() + 10.0 {
                     break;
                 }
+                vis = Some(match vis {
+                    Some((a, _)) => (a, idx),
+                    None => (idx, idx),
+                });
                 let is_cur = idx == self.current;
                 let hovered = pointer
                     .map(|q| strip.contains(q) && r0.contains(q))
@@ -1985,9 +3257,15 @@ impl Viewer {
 
                 x += w + gap;
             }
+            if let Some((lo, hi)) = vis {
+                self.thumb_win = (lo, hi);
+                self.thumb_win_valid = true;
+            } else {
+                self.thumb_win_valid = false;
+            }
             // hover 只用来判定点击，不再额外画框；点了也不把条子自动滚到别的位置
             if let Some(idx) = hovered_idx {
-                if ctx.input(|i| i.pointer.primary_clicked()) {
+                if !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
                     actions.goto = Some(idx);
                 }
             }
@@ -1995,7 +3273,7 @@ impl Viewer {
 
         // 横向滚动 & 阻尼（只在鼠标落在抽屉里时接管滚轮）
         let in_panel = pointer.map(|q| rect.contains(q)).unwrap_or(false);
-        if in_panel {
+        if in_panel && !self.modal_active() {
             let (wheel_v, wheel_h) = ctx.input(|i| (i.smooth_scroll_delta.y, i.smooth_scroll_delta.x));
             let delta = if wheel_h.abs() > 1.0 { wheel_h } else { wheel_v };
             if delta.abs() > 1.0 {
@@ -2052,7 +3330,7 @@ impl Viewer {
                 [tip, center + Vec2::new(-4.0 * dir, 7.0)],
                 Stroke::new(1.4, ink),
             );
-            if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
+            if hovered && !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
                 let target = self.strip_scroll + if right_side { step } else { -step };
                 self.strip_target = Some(target.clamp(0.0, max_scroll));
             }
@@ -2101,6 +3379,133 @@ impl Viewer {
             w += (thumb_h * aspect).clamp(24.0, 220.0) + THUMB_GAP;
         }
         w
+    }
+
+    /// 右下角设置入口：平时隐身，鼠标扫到角落才浮出来；点开暂时只有「关联」一项。
+    fn draw_settings(&mut self, p: &egui::Painter, screen: Rect, ctx: &egui::Context) {
+        if self.book.is_none() || self.drawer > 8.0 || self.modal_active() {
+            self.settings_open = false;
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let clicked = ctx.input(|i| i.pointer.primary_clicked());
+        let pos = ctx.input(|i| i.pointer.interact_pos());
+        let center = Pos2::new(screen.right() - 24.0, screen.bottom() - 22.0);
+        let icon = Rect::from_center_size(center, Vec2::splat(30.0));
+        let hot = Rect::from_min_max(
+            Pos2::new(screen.right() - 104.0, screen.bottom() - 96.0),
+            screen.max,
+        );
+        let near = pointer.map(|q| hot.contains(q)).unwrap_or(false);
+        let t = ctx.animate_bool_with_time(
+            egui::Id::new("settings-gear"),
+            near || self.settings_open,
+            0.14,
+        );
+        if t > 0.01 {
+            let a = (t * 255.0) as u8;
+            p.circle_filled(center, 14.0, self.plate((a as f32 * 0.66) as u8));
+            p.circle_stroke(center, 14.0, Stroke::new(1.0, self.ink((a as f32 * 0.22) as u8)));
+            let ink = self.ink((a as f32 * 0.70) as u8);
+            // 齿轮：八颗齿 + 一圈内环
+            for k in 0..8 {
+                let ang = k as f32 / 8.0 * std::f32::consts::TAU;
+                let dir = Vec2::new(ang.cos(), ang.sin());
+                p.line_segment(
+                    [center + dir * 5.2, center + dir * 7.9],
+                    Stroke::new(2.1, ink),
+                );
+            }
+            p.circle_stroke(center, 4.5, Stroke::new(2.1, ink));
+            if t < 0.99 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+        }
+        if clicked && t > 0.35 && pos.map(|q| icon.contains(q)).unwrap_or(false) {
+            self.settings_open = !self.settings_open;
+            ctx.request_repaint();
+        }
+        if !self.settings_open {
+            return;
+        }
+
+        let panel = Rect::from_min_size(
+            Pos2::new(screen.right() - 272.0, screen.bottom() - 140.0),
+            Vec2::new(252.0, 96.0),
+        );
+        p.rect_filled(panel.translate(Vec2::new(0.0, 4.0)), 12.0, Color32::from_black_alpha(26));
+        p.rect_filled(panel, 12.0, self.plate(250));
+        p.rect_stroke(panel, 12.0, Stroke::new(1.0, self.ink(20)), StrokeKind::Inside);
+        p.text(
+            panel.left_top() + Vec2::new(14.0, 10.0),
+            Align2::LEFT_TOP,
+            "设置",
+            FontId::proportional(11.5),
+            self.ink(105),
+        );
+
+        let row = Rect::from_min_max(
+            Pos2::new(panel.left() + 8.0, panel.top() + 32.0),
+            Pos2::new(panel.right() - 8.0, panel.bottom() - 8.0),
+        );
+        let row_hot = pointer.map(|q| row.contains(q)).unwrap_or(false);
+        if row_hot {
+            p.rect_filled(row, 8.0, self.veil(10));
+        }
+        p.text(
+            row.left_top() + Vec2::new(8.0, 6.0),
+            Align2::LEFT_TOP,
+            "关联",
+            FontId::proportional(14.0),
+            self.ink(228),
+        );
+        let fresh = self
+            .settings_note
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(6));
+        let (sub, sub_color) = match fresh {
+            Some((text, _)) => (text.as_str(), Color32::from_rgb(86, 158, 104)),
+            None => ("关联所有支持的格式（不改默认程序）", self.ink(108)),
+        };
+        p.text(
+            row.left_top() + Vec2::new(8.0, 27.0),
+            Align2::LEFT_TOP,
+            sub,
+            FontId::proportional(11.5),
+            sub_color,
+        );
+        let chev = Pos2::new(row.right() - 13.0, row.top() + 16.0);
+        p.line_segment(
+            [chev + Vec2::new(-3.0, -3.5), chev + Vec2::new(1.0, 0.0)],
+            Stroke::new(1.2, self.ink(80)),
+        );
+        p.line_segment(
+            [chev + Vec2::new(1.0, 0.0), chev + Vec2::new(-3.0, 3.5)],
+            Stroke::new(1.2, self.ink(80)),
+        );
+
+        if clicked {
+            if row_hot {
+                match crate::assoc::associate() {
+                    Ok(n) => {
+                        self.settings_note =
+                            Some((format!("已关联 {n} 种格式"), std::time::Instant::now()))
+                    }
+                    Err(e) => {
+                        self.settings_note =
+                            Some((format!("关联失败：{e}"), std::time::Instant::now()))
+                    }
+                }
+                ctx.request_repaint();
+            } else if !panel.contains(pos.unwrap_or(Pos2::ZERO))
+                && !icon.contains(pos.unwrap_or(Pos2::ZERO))
+            {
+                self.settings_open = false;
+            }
+        }
+        if self.settings_note.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
     }
 
     fn draw_hud(&self, p: &egui::Painter, screen: Rect) {
@@ -2271,7 +3676,58 @@ fn rounded_image(p: &egui::Painter, id: egui::TextureId, rect: Rect, radius: f32
 fn recent_store_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|p| p.join("comicpp").join("recent.txt"))
+        .map(|p| p.join(crate::DATA_DIR).join("recent.txt"))
+}
+
+/// 小锁的记录：密码哈希 + 锁起来的路径，和 recent.txt 分开放
+fn lock_store_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join(crate::DATA_DIR).join("lock.txt"))
+}
+
+/// 每次装一个盐，让 4 位数字的哈希不能直接查表
+fn new_salt() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!(
+        "{:016x}",
+        nanos ^ ((std::process::id() as u64) << 32) ^ 0x9e37_79b9_7f4a_7c15
+    )
+}
+
+fn pin_hash(salt: &str, pin: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("comicpp-lock|{salt}|{pin}").as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 用户给的那个 24×24 保险箱图标：只描边，缩到 16px，
+/// 和左边时钟的 16px 直径一样大，两个图标摆一起才齐。
+fn draw_safe(p: &egui::Painter, center: Pos2, col: Color32, width: f32) {
+    let s = 16.0 / 24.0;
+    let q = |x: f32, y: f32| center + Vec2::new((x - 12.0) * s, (y - 12.0) * s);
+    let pts = vec![
+        q(2.0, 7.0),
+        q(4.0, 3.0),
+        q(20.0, 3.0),
+        q(22.0, 7.0),
+        q(22.0, 20.0),
+        q(21.0, 21.0),
+        q(3.0, 21.0),
+        q(2.0, 20.0),
+    ];
+    p.add(egui::Shape::closed_line(pts, Stroke::new(width, col)));
+    // 箱门中间那道小横线
+    p.line_segment(
+        [q(9.0, 12.0), q(15.0, 12.0)],
+        Stroke::new(width * 1.15, col),
+    );
 }
 
 fn is_archive(p: &std::path::Path) -> bool {
@@ -2311,6 +3767,16 @@ fn fit_in(outer: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(outer.center(), Vec2::new(w, h))
 }
 
+/// 当前页在标题栏里显示的文件名（文件夹/单图序列用）
+fn page_display_name(book: &Book, idx: usize) -> String {
+    book.pages
+        .get(idx)
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| book.title.clone())
+}
+
 fn short_name(s: &str, n: usize) -> String {
     let mut out: String = s.chars().take(n).collect();
     if s.chars().count() > n {
@@ -2338,7 +3804,7 @@ fn cover_cache_path(path: &std::path::Path) -> Option<PathBuf> {
     }
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     Some(
-        base.join("comicpp")
+        base.join(crate::DATA_DIR)
             .join("covers")
             .join(format!("{h:016x}.png")),
     )
@@ -2363,61 +3829,92 @@ fn prune_cover_cache(keep: &std::path::Path) {
     }
 }
 
-/// 后台解一张封面：压缩包取第一页，图片就是它自己
-fn spawn_cover(tx: crossbeam_channel::Sender<CoverArt>, path: PathBuf) {
-    std::thread::Builder::new()
-        .name("cover".into())
-        .spawn(move || {
-            let cache = cover_cache_path(&path);
-            // 命中缓存：只读一张几百像素的小图
-            if let Some(cp) = &cache {
-                if cp.exists() {
-                    if let Ok(img) = image::open(cp) {
-                        let img = img.to_rgba8();
-                        let (w, h) = (img.width(), img.height());
-                        if w > 0 && h > 0 {
-                            let _ = tx.send(CoverArt {
-                                path,
-                                size: [w, h],
-                                rgba: img.into_raw(),
-                            });
-                            return;
-                        }
-                    }
+/// 解一张封面：压缩包取第一页，图片就是它自己。
+/// 只在封面线程里跑（单线程），文件夹里的图直接按路径解，不再先读成几百 MB 的字节。
+fn make_cover(path: PathBuf, tx: crossbeam_channel::Sender<CoverArt>) {
+    let cache = cover_cache_path(&path);
+    // 命中缓存：只读一张几百像素的小图
+    if let Some(cp) = &cache {
+        if cp.exists() {
+            if let Ok(img) = image::open(cp) {
+                let img = img.to_rgba8();
+                let (w, h) = (img.width(), img.height());
+                if w > 0 && h > 0 {
+                    let _ = tx.send(CoverArt {
+                        path,
+                        size: [w, h],
+                        rgba: img.into_raw(),
+                    });
+                    return;
                 }
             }
-            let Ok(book) = Book::open(&path) else { return };
-            // 单张图打开时 pages 是整个目录的序列，封面必须取「点开的这一张」而不是第 0 张
-            let key = path.to_string_lossy().to_string();
-            let idx = book.pages.iter().position(|p| p == &key).unwrap_or(0);
-            let Ok(mut reader) = crate::book::Reader::open(&book) else {
+        }
+    }
+    let Ok(book) = Book::open(&path) else { return };
+    // 单张图打开时 pages 是整个目录的序列，封面必须取「点开的这一张」而不是第 0 张
+    let key = path.to_string_lossy().to_string();
+    let idx = book.pages.iter().position(|p| p == &key).unwrap_or(0);
+    let img = if book.kind == crate::book::BookKind::Dir {
+        let Some(p) = book.pages.get(idx) else { return };
+        let ext = std::path::Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if crate::paint::is_paint_ext(&ext) {
+            // 画稿只读自带的小预览，不为一张封面去合成整张画布
+            let Some((w, h, data)) = crate::paint::thumbnail(std::path::Path::new(p), 512)
+            else {
                 return;
             };
-            let Ok(raw) = reader.read(idx) else { return };
-            let Ok(img) = crate::book::decode_bytes(&raw.bytes) else {
+            let Some(image) = image::RgbaImage::from_raw(w, h, data) else {
                 return;
             };
-            let (w, h) = (img.width(), img.height());
-            if w == 0 || h == 0 {
+            image::DynamicImage::ImageRgba8(image)
+        } else if ext == "psd" {
+            let Some(image) = crate::psd::decode_file(std::path::Path::new(p)) else {
                 return;
-            }
-            let tw = w.min(240).max(1);
-            let th = ((tw as f32 * h as f32 / w as f32).round() as u32).max(1);
-            let small = image::imageops::thumbnail(&img, tw, th);
-            if let Some(cp) = &cache {
-                if let Some(dir) = cp.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = small.save(cp);
-                prune_cover_cache(cp);
-            }
-            let _ = tx.send(CoverArt {
-                path,
-                size: [small.width(), small.height()],
-                rgba: small.into_raw(),
-            });
-        })
-        .ok();
+            };
+            image::DynamicImage::ImageRgba8(image)
+        } else {
+            let Ok(r) = image::ImageReader::open(std::path::Path::new(p)) else {
+                return;
+            };
+            let Ok(mut r) = r.with_guessed_format() else { return };
+            r.no_limits();
+            let Ok(img) = r.decode() else { return };
+            img
+        }
+    } else {
+        let Ok(mut reader) = crate::book::Reader::open(&book) else {
+            return;
+        };
+        let Ok(raw) = reader.read(idx) else { return };
+        let Ok(img) = crate::book::decode_bytes(&raw.bytes) else {
+            return;
+        };
+        image::DynamicImage::ImageRgba8(img)
+    };
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return;
+    }
+    let tw = w.min(240).max(1);
+    let th = ((tw as f32 * h as f32 / w as f32).round() as u32).max(1);
+    // 直接在 DynamicImage 上缩，省掉一份整图 RGBA
+    let small = image::imageops::thumbnail(&img, tw, th);
+    if let Some(cp) = &cache {
+        if let Some(dir) = cp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = small.save(cp);
+        prune_cover_cache(cp);
+    }
+    let _ = tx.send(CoverArt {
+        path,
+        size: [small.width(), small.height()],
+        rgba: small.into_raw(),
+    });
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -2426,17 +3923,19 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
-/// 数据目录：%LOCALAPPDATA%\comicpp（和 main.rs 里的 state.txt 同一个地方）
+/// 数据目录：%LOCALAPPDATA%\comicpp（沿用旧名，改名不丢最近记录）
 fn state_dir() -> PathBuf {
     match std::env::var("LOCALAPPDATA") {
-        Ok(p) => PathBuf::from(p).join("comicpp"),
+        Ok(p) => PathBuf::from(p).join(crate::DATA_DIR),
         Err(_) => PathBuf::from("."),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::lock_menu_input;
     use super::spread_release;
+    use super::LockMenuInput;
     use super::{Pos2, Rect, Vec2, Viewer};
 
     fn band(left: f32) -> (Rect, Rect) {
@@ -2556,6 +4055,24 @@ mod tests {
         assert_eq!(spread_release(0.0, 0, cur, true, 0.10).1, 0.0);
         assert_eq!(spread_release(0.0, 0, cur, true, -0.40).1, 0.0);
         assert_eq!(spread_release(1.0, 0, cur, false, 0.40).1, 1.0);
+    }
+
+    /// 右键弹出的「锁定」菜单：弹出来的那一帧右键还没归零，
+    /// 不能把这次右键当成「点到外面」，否则菜单只活一帧，根本点不到。
+    #[test]
+    fn lock_menu_survives_the_click_that_opened_it() {
+        use super::LockMenuInput::{Act, Dismiss, Keep};
+        // 弹出的这一帧：右键 + 指针在菜单外（菜单在指针右下 8px）
+        assert_eq!(lock_menu_input(true, false, true, false), Keep);
+        // 下一帧：无输入，继续留着
+        assert_eq!(lock_menu_input(false, false, false, false), Keep);
+        // 左键落在菜单上：执行
+        assert_eq!(lock_menu_input(false, true, false, true), Act);
+        // 左键点外面、右键点外面：收起
+        assert_eq!(lock_menu_input(false, true, false, false), Dismiss);
+        assert_eq!(lock_menu_input(false, false, true, false), Dismiss);
+        // 悬停等普通帧：保持
+        assert_eq!(lock_menu_input(false, false, false, true), Keep);
     }
 }
 

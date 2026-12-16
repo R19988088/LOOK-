@@ -1,8 +1,11 @@
 // release 版不要弹黑色控制台窗口；debug 版留着，方便看日志和 panic
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assoc;
 mod book;
 mod decode;
+mod paint;
+mod psd;
 mod ui;
 
 use std::sync::Arc;
@@ -11,9 +14,36 @@ use std::time::Duration;
 use ui::{Actions, Viewer};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+
+/// 用户数据目录名：沿用旧的 comicpp，改名后最近记录、窗口状态、封面缓存都不丢。
+pub(crate) const DATA_DIR: &str = "comicpp";
+
+/// 临时启动性能追踪（PICPLUS_TRACE=1 时写 %TEMP%\picplus_trace.log）
+pub(crate) fn trace(msg: &str) {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("PICPLUS_TRACE").is_some()) {
+        return;
+    }
+    let path = std::env::temp_dir().join("picplus_trace.log");
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    // 整行一次写入：多个解码线程同时打点时也不会把两行拼在一起
+    let line = format!("{ms} {msg}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 
 /// 上次退出时的窗口位置/尺寸，以及单双页和漫画左右朝向
 #[derive(Clone, Copy, Default)]
@@ -29,7 +59,7 @@ struct UiState {
 
 fn state_path() -> Option<std::path::PathBuf> {
     let base = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    Some(base.join("comicpp").join("state.txt"))
+    Some(base.join(DATA_DIR).join("state.txt"))
 }
 
 fn load_state() -> UiState {
@@ -66,26 +96,32 @@ struct Gfx {
 
 impl Gfx {
     fn new(window: Arc<Window>) -> Self {
+        trace("gfx: begin");
+        // 字体文件（微软雅黑 20MB+）在后台线程读，和下面的 GPU 初始化并行，省掉 ~200ms 串行等待
+        let fonts_job = std::thread::spawn(load_font_files);
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
             .expect("创建 surface 失败");
+        trace("gfx: surface ok");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
         .expect("没有可用的 GPU 适配器");
+        trace("gfx: adapter ok");
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("comicpp"),
+            label: Some("picplus"),
             required_features: wgpu::Features::empty(),
             // 长条漫画动辄 8000px 高，纹理上限直接吃适配器上限
             required_limits: adapter.limits(),
             ..Default::default()
         }))
         .expect("创建 GPU 设备失败");
+        trace("gfx: device ok");
 
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -95,7 +131,9 @@ impl Gfx {
 
         let egui_ctx = egui::Context::default();
         egui_ctx.set_visuals(egui::Visuals::dark());
-        install_fonts(&egui_ctx);
+        let loaded_fonts = fonts_job.join().unwrap_or([None, None]);
+        install_fonts(&egui_ctx, loaded_fonts);
+        trace("gfx: fonts ok");
 
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -169,7 +207,57 @@ fn apply_window_appearance(window: &Window, light: bool) {
     }
 }
 
-fn install_fonts(ctx: &egui::Context) {
+/// 窗口 / 任务栏图标：编译期把 PNG 打进 exe，跑起来再解成 RGBA
+fn app_icon() -> Option<winit::window::Icon> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// 窗口还没画第一帧时，让系统用界面底色去擦背景：
+/// 这样启动那零点几秒是「一块浅色」，而不是白底 + 底下一条黑。
+#[cfg(target_os = "windows")]
+fn set_window_background(window: &Window, light: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    const GCLP_HBRBACKGROUND: i32 = -10;
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetClassLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    }
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(w) = handle.as_raw() else {
+        return;
+    };
+    // COLORREF 是 0x00BBGGRR，和 wgpu 的 0..1 顺序反过来
+    let color: u32 = if light { 0x00F5_F1F1 } else { 0x000C_0909 };
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if brush != 0 {
+            SetClassLongPtrW(w.hwnd.get(), GCLP_HBRBACKGROUND, brush);
+        }
+    }
+}
+
+fn read_first_font(paths: &[&str]) -> Option<Vec<u8>> {
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn load_font_files() -> [Option<Vec<u8>>; 2] {
     // 西文/数字优先用 Segoe UI（比等线干净得多），中文回退微软雅黑 Light。
     let latin: &[&str] = &[
         r"C:\Windows\Fonts\segoeui.ttf",
@@ -183,18 +271,18 @@ fn install_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
     ];
+    [read_first_font(latin), read_first_font(cjk)]
+}
 
+fn install_fonts(ctx: &egui::Context, mut loaded: [Option<Vec<u8>>; 2]) {
     let mut fonts = egui::FontDefinitions::default();
     let mut installed: Vec<&str> = Vec::new();
-    for (key, list) in [("ui", latin), ("cjk", cjk)] {
-        for path in list {
-            if let Ok(bytes) = std::fs::read(path) {
-                let mut data = egui::FontData::from_owned(bytes);
-                data.index = 0;
-                fonts.font_data.insert(key.to_owned(), data.into());
-                installed.push(key);
-                break;
-            }
+    for (key, bytes) in [("ui", loaded[0].take()), ("cjk", loaded[1].take())] {
+        if let Some(bytes) = bytes {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = 0;
+            fonts.font_data.insert(key.to_owned(), data.into());
+            installed.push(key);
         }
     }
 
@@ -232,6 +320,9 @@ struct App {
     ui_state: UiState,
     /// 上次写盘时间，拖动窗口时别每帧都写
     last_state_save: Option<std::time::Instant>,
+    /// 下一次主动唤醒时间（等解码结果 / 短动画）：到点由事件循环叫醒重绘，
+    /// 不在这里空转 request_redraw
+    wake_at: Option<std::time::Instant>,
 }
 
 impl App {
@@ -270,6 +361,17 @@ impl App {
         let t0 = std::time::Instant::now();
         let window = self.window.clone()?;
         let gfx = self.gfx.as_mut()?;
+
+        // 窗口在 GPU 初始化期间可能已经被系统改过尺寸（恢复 DPI / 位置时很常见）。
+        // 每帧先把 surface 对齐到当前窗口：否则第一帧会按旧尺寸出图，
+        // 下面空出来的一条就是纯黑的——这就是启动时那块黑块。
+        let now_size = window.inner_size();
+        if now_size.width == 0 || now_size.height == 0 {
+            return Some(Duration::from_millis(50));
+        }
+        if now_size.width != gfx.config.width || now_size.height != gfx.config.height {
+            gfx.resize(now_size);
+        }
 
         let ppp = window.scale_factor() as f32;
         let ctx = gfx.egui_ctx.clone();
@@ -326,11 +428,21 @@ impl App {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.06,
-                            a: 1.0,
+                        // 底色跟界面底色一致：万一有一帧没盖满，也不该闪出一块黑
+                        load: wgpu::LoadOp::Clear(if self.viewer.theme_is_light() {
+                            wgpu::Color {
+                                r: 0.945,
+                                g: 0.945,
+                                b: 0.961,
+                                a: 1.0,
+                            }
+                        } else {
+                            wgpu::Color {
+                                r: 0.035,
+                                g: 0.035,
+                                b: 0.047,
+                                a: 1.0,
+                            }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -410,10 +522,11 @@ impl App {
         if a.open_dialog {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter(
-                    "漫画 / 图片",
+                    "图片 / 漫画",
                     &[
-                        "zip", "cbz", "7z", "cb7", "jpg", "jpeg", "png", "webp", "gif", "bmp",
-                        "tif", "tiff", "avif",
+                        "zip", "cbz", "7z", "cb7", "jpg", "jpeg", "jfif", "png", "webp", "gif",
+                        "bmp", "tif", "tiff", "avif", "tga", "jp2", "qoi", "psd", "sai",
+                        "sai2", "sssp",
                     ],
                 )
                 .pick_file()
@@ -429,7 +542,10 @@ impl App {
         if a.toggle_theme {
             self.viewer.toggle_theme();
             #[cfg(target_os = "windows")]
-            apply_window_appearance(window, self.viewer.theme_is_light());
+            {
+                apply_window_appearance(window, self.viewer.theme_is_light());
+                set_window_background(window, self.viewer.theme_is_light());
+            }
             window.request_redraw();
         }
     }
@@ -437,6 +553,7 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        trace("resumed: enter");
         if self.window.is_some() {
             return;
         }
@@ -450,8 +567,11 @@ impl ApplicationHandler for App {
             self.viewer.set_spread_state(st.spread, st.swap);
         }
         let mut attrs = Window::default_attributes()
-            .with_title("comic++")
+            .with_title("图+ · Pic+")
             .with_decorations(false)
+            // 先藏一下：等背景刷子换成界面底色再亮出来，避免先闪一眼系统白底
+            .with_visible(false)
+            .with_window_icon(app_icon())
             .with_inner_size(if st.valid {
                 LogicalSize::new(st.w, st.h)
             } else {
@@ -468,6 +588,12 @@ impl ApplicationHandler for App {
             attrs.with_undecorated_shadow(true)
         };
         let window = Arc::new(event_loop.create_window(attrs).expect("创建窗口失败"));
+        trace("resumed: window created");
+        // 先把系统擦背景的刷子换成界面底色，再亮出来：启动过程里不会出现白底/黑块
+        #[cfg(target_os = "windows")]
+        set_window_background(&window, self.viewer.theme_is_light());
+        window.set_visible(true);
+        window.focus_window();
         // 双页 / 左右朝向跟着上次走：漫画的「右开」不用每本书重设一遍
         let (spread, swap) = self.viewer.spread_state();
         self.ui_state.spread = spread;
@@ -475,7 +601,11 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "windows")]
         apply_window_appearance(&window, self.viewer.theme_is_light());
         self.gfx = Some(Gfx::new(window.clone()));
+        trace("resumed: Gfx::new done");
         self.window = Some(window.clone());
+        // 先把第一帧真正画出来再进事件循环，省得空窗多闪一下
+        let _ = self.render();
+        trace("resumed: first render done");
         event_loop.set_control_flow(ControlFlow::Wait);
         window.request_redraw();
     }
@@ -512,9 +642,22 @@ impl ApplicationHandler for App {
                 let delay = self.render();
                 let pending = std::mem::take(&mut self.pending);
                 self.apply_actions(&window, pending);
-                if let Some(delay) = delay {
-                    if delay <= Duration::from_millis(50) {
+                match delay {
+                    Some(d) if d.is_zero() => {
+                        // 立刻还要画：例如拖拽 / 动画进行中
+                        self.wake_at = None;
                         window.request_redraw();
+                    }
+                    Some(d) if d <= Duration::from_millis(50) => {
+                        // 等解码结果 / 短动画：约好时间由事件循环到点叫醒，
+                        // 不在主线程空转 request_redraw（既省 CPU，也不跟解码线程抢核心）
+                        self.wake_at = Some(
+                            std::time::Instant::now()
+                                + d.max(Duration::from_millis(4)),
+                        );
+                    }
+                    _ => {
+                        self.wake_at = None;
                     }
                 }
             }
@@ -588,11 +731,31 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        // 上次约好的唤醒时间到了：重绘一帧（pump 会取走 worker 解好的图）
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) && self.wake_at.take().is_some()
+        {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match self.wake_at {
+            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // 安装器 / 脚本用：静默把 图+ 写进所有支持格式的「打开方式」，不改默认程序
+    if args.iter().any(|a| a == "--associate") {
+        let _ = assoc::associate();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--mk7z") {
         let src = &args[i + 1];
         let dst = &args[i + 2];
@@ -603,12 +766,15 @@ fn main() {
         return;
     }
     let event_loop = EventLoop::new().expect("创建事件循环失败");
+    trace("main: start");
     let mut app = App::default();
+    trace("main: Viewer::new done");
     if args.iter().any(|a| a == "--auto") {
         app.auto = true;
     }
     for path in args.iter().skip(1).filter(|a| !a.starts_with("--")) {
         app.viewer.open(std::path::Path::new(path));
+        trace("main: open done");
     }
     event_loop.run_app(&mut app).expect("运行失败");
 }

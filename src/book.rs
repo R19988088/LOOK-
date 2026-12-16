@@ -10,6 +10,7 @@ use zip::ZipArchive;
 
 pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "avif", "tga", "jp2", "qoi",
+    "psd", "sai", "sai2", "sssp",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,6 +27,8 @@ pub struct Book {
     pub kind: BookKind,
     /// zip/7z 里是条目名；文件夹里是绝对路径
     pub pages: Vec<String>,
+    /// 是从「单张图片」点开的（同目录的图会排成序列，但这本书默认不铺双页）
+    pub single_image: bool,
 }
 
 impl Book {
@@ -56,6 +59,7 @@ impl Book {
                 title,
                 kind: BookKind::Dir,
                 pages,
+                single_image: true,
             });
         }
 
@@ -140,6 +144,7 @@ impl Book {
             title,
             kind,
             pages,
+            single_image: false,
         })
     }
 
@@ -155,10 +160,13 @@ impl Book {
 fn collect_images_shallow(dir: &Path, out: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
+        // 用目录项自带的文件类型：Windows 的 FindNextFile 已经附带属性，
+        // 不再为每个文件额外发一次 metadata 系统调用（成百上千个文件时很明显）
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
             continue;
         }
+        let p = entry.path();
         if p.extension()
             .and_then(|e| e.to_str())
             .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
@@ -173,9 +181,10 @@ fn collect_dir(dir: &Path, out: &mut Vec<String>) -> Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in fs::read_dir(&d).with_context(|| format!("读取目录 {}", d.display()))? {
-            let entry = entry?;
+            let Ok(entry) = entry else { continue };
+            let Ok(ft) = entry.file_type() else { continue };
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
             } else if p
                 .extension()
@@ -210,7 +219,7 @@ fn sevenz_cache_dir(path: &Path) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("comicpp")
+        .join(crate::DATA_DIR)
         .join("sz");
     Ok(base.join(format!("{h:016x}")))
 }
@@ -326,9 +335,15 @@ impl Reader {
 
 /// 只用解码器判断尺寸，不为缩略图分配大缓冲的便宜路径留给后续优化。
 pub fn decode_bytes(bytes: &[u8]) -> Result<image::RgbaImage> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
+    if crate::psd::is_psd(bytes) {
+        return crate::psd::decode_bytes(bytes)
+            .ok_or_else(|| anyhow!("PSD 解码失败"));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .context("无法识别图片格式")?;
+    // 压缩包里的整页大图同样不受默认 512MiB 分配上限限制
+    reader.no_limits();
     let img = reader.decode().context("解码失败")?;
     Ok(img.to_rgba8())
 }
