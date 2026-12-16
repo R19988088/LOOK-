@@ -43,16 +43,28 @@ struct Job {
     book: Arc<Book>,
     generation: u64,
     book_id: u64,
+    /// false = 后台预生成磁盘缓存，不往 UI 送纹理；true = 抽屉里看得见、需要立刻显示的缩略图
+    deliver: bool,
+}
+
+/// 整页任务计数（排队 + 解码中）：缩略图线程据此让路，别和整页抢内存带宽。
+struct PendingGuard<'a>(&'a AtomicU32);
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct Decoder {
     full_tx: Sender<Job>,
     thumb_tx: Sender<Job>,
+    thumb_bg_tx: Sender<Job>,
     done_rx: Receiver<Decoded>,
     full_inflight: HashSet<usize>,
     thumb_inflight: HashSet<usize>,
     generation: Arc<AtomicU64>,
     book_id: Arc<AtomicU64>,
+    full_pending: Arc<AtomicU32>,
 }
 
 impl Decoder {
@@ -65,10 +77,12 @@ impl Decoder {
 
         let (full_tx, full_rx) = unbounded::<Job>();
         let (thumb_tx, thumb_rx) = unbounded::<Job>();
+        let (thumb_bg_tx, thumb_bg_rx) = unbounded::<Job>();
         let (done_tx, done_rx) = unbounded::<Decoded>();
         let generation = Arc::new(AtomicU64::new(0));
         let book_id = Arc::new(AtomicU64::new(0));
         let full_active = Arc::new(AtomicU32::new(0));
+        let full_pending = Arc::new(AtomicU32::new(0));
 
         for i in 0..full_threads {
             let rx: Receiver<Job> = full_rx.clone();
@@ -76,32 +90,56 @@ impl Decoder {
             let generation = generation.clone();
             let current_book = book_id.clone();
             let full_active = full_active.clone();
+            let full_pending = full_pending.clone();
             std::thread::Builder::new()
                 .name(format!("decode-full-{i}"))
-                .spawn(move || full_worker(rx, done_tx, generation, current_book, full_active))
+                .spawn(move || {
+                    full_worker(
+                        rx,
+                        done_tx,
+                        generation,
+                        current_book,
+                        full_active,
+                        full_pending,
+                    )
+                })
                 .ok();
         }
 
         {
             let rx: Receiver<Job> = thumb_rx.clone();
+            let bg_rx: Receiver<Job> = thumb_bg_rx.clone();
             let done_tx = done_tx.clone();
             let generation = generation.clone();
             let current_book = book_id.clone();
             let full_active = full_active.clone();
+            let full_pending = full_pending.clone();
             std::thread::Builder::new()
                 .name("decode-thumb".into())
-                .spawn(move || thumb_worker(rx, done_tx, generation, current_book, full_active))
+                .spawn(move || {
+                    thumb_worker(
+                        rx,
+                        bg_rx,
+                        done_tx,
+                        generation,
+                        current_book,
+                        full_active,
+                        full_pending,
+                    )
+                })
                 .ok();
         }
 
         Self {
             full_tx,
             thumb_tx,
+            thumb_bg_tx,
             done_rx,
             full_inflight: HashSet::new(),
             thumb_inflight: HashSet::new(),
             generation,
             book_id,
+            full_pending,
         }
     }
 
@@ -133,6 +171,7 @@ impl Decoder {
         if !self.full_inflight.insert(idx) {
             return;
         }
+        self.full_pending.fetch_add(1, Ordering::AcqRel);
         if self
             .full_tx
             .send(Job {
@@ -140,9 +179,11 @@ impl Decoder {
                 book: book.clone(),
                 generation: self.current_generation(),
                 book_id,
+                deliver: true,
             })
             .is_err()
         {
+            self.full_pending.fetch_sub(1, Ordering::AcqRel);
             self.full_inflight.remove(&idx);
         }
     }
@@ -158,10 +199,62 @@ impl Decoder {
                 book: book.clone(),
                 generation: self.current_generation(),
                 book_id,
+                deliver: true,
             })
             .is_err()
         {
             self.thumb_inflight.remove(&idx);
+        }
+    }
+
+    /// 后台把整本书的缩略图逐张解好写进磁盘缓存（低优先级，让路给整页解码）。
+    /// 从当前页向两边扩散排队，用户附近几页最先有；抽屉打开时直接从缓存读小图。
+    pub fn prefetch_thumbs(&mut self, book: &Arc<Book>, current: usize, book_id: u64) {
+        let n = book.len();
+        if n == 0 {
+            return;
+        }
+        let cur = current.min(n - 1);
+        let generation = self.current_generation();
+        let mut d = 0usize;
+        loop {
+            let mut any = false;
+            if cur + d < n {
+                any = true;
+                if self
+                    .thumb_bg_tx
+                    .send(Job {
+                        idx: cur + d,
+                        book: book.clone(),
+                        generation,
+                        book_id,
+                        deliver: false,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if d > 0 && d <= cur {
+                any = true;
+                if self
+                    .thumb_bg_tx
+                    .send(Job {
+                        idx: cur - d,
+                        book: book.clone(),
+                        generation,
+                        book_id,
+                        deliver: false,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if !any {
+                break;
+            }
+            d += 1;
         }
     }
 
@@ -190,10 +283,13 @@ fn full_worker(
     generation: Arc<AtomicU64>,
     current_book: Arc<AtomicU64>,
     full_active: Arc<AtomicU32>,
+    full_pending: Arc<AtomicU32>,
 ) {
     let mut reader: Option<Reader> = None;
     let mut reader_path: Option<PathBuf> = None;
     while let Ok(job) = rx.recv() {
+        // 无论过期与否都记着把排队计数还掉
+        let _pending = PendingGuard(&full_pending);
         if job.book_id != current_book.load(Ordering::Acquire) {
             continue; // 换书了
         }
@@ -257,18 +353,85 @@ fn full_worker(
     }
 }
 
-/// 缩略图：单线程，先查磁盘缓存；整页在解的时候先让路。
+/// 缩略图：单线程，高优先级队列（抽屉里看得见的）始终排在后台预生成之前；
+/// 整页在排队/解码时后台预生成先让路。
 fn thumb_worker(
     rx: Receiver<Job>,
+    bg_rx: Receiver<Job>,
     done: Sender<Decoded>,
     generation: Arc<AtomicU64>,
     current_book: Arc<AtomicU64>,
     full_active: Arc<AtomicU32>,
+    full_pending: Arc<AtomicU32>,
 ) {
     let mut reader: Option<Reader> = None;
     let mut reader_path: Option<PathBuf> = None;
-    while let Ok(job) = rx.recv() {
+    // 后台任务等整页让路时如果抽屉来了高优先级请求，先把它挂在这里去处理高优先级
+    let mut deferred_bg: Option<Job> = None;
+    loop {
+        // 先清高优先级队列；空下来才从后台队列取
+        let job = match rx.try_recv() {
+            Ok(j) => j,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                if let Some(j) = deferred_bg.take() {
+                    j
+                } else {
+                    crossbeam_channel::select! {
+                        recv(rx) -> msg => match msg {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        },
+                        recv(bg_rx) -> msg => match msg {
+                            Ok(j) => j,
+                            Err(_) => break,
+                        },
+                    }
+                }
+            }
+        };
         if job.book_id != current_book.load(Ordering::Acquire) {
+            continue;
+        }
+        if !job.deliver {
+            // 后台预生成：已有磁盘缓存就跳过，不占 UI 显存
+            let Some(p) = thumb_cache_path(&job.book, job.idx) else {
+                continue;
+            };
+            if p.exists() {
+                continue;
+            }
+            // 整页正在排队或解码：先让路，别去抢内存带宽；
+            // 期间抽屉如果来了看得见的缩略图请求，立刻挂起后台任务先去处理它
+            let mut job_opt = Some(job);
+            loop {
+                if job_opt
+                    .as_ref()
+                    .map(|j| j.book_id != current_book.load(Ordering::Acquire))
+                    .unwrap_or(true)
+                {
+                    job_opt = None;
+                    break;
+                }
+                if full_active.load(Ordering::Acquire) == 0
+                    && full_pending.load(Ordering::Acquire) == 0
+                {
+                    break;
+                }
+                if !rx.is_empty() {
+                    deferred_bg = job_opt.take();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let Some(job) = job_opt else {
+                continue;
+            };
+            prepare_reader(&job.book, &mut reader, &mut reader_path);
+            if let Some(img) = decode_thumb_page(&job.book, &mut reader, job.idx) {
+                let (size, rgba) = thumb_rgba(img);
+                save_thumb(&job.book, job.idx, size, &rgba);
+            }
             continue;
         }
         if let Some((size, rgba)) = load_thumb(&job.book, job.idx) {
@@ -406,12 +569,18 @@ fn paint_thumb(path: &Path) -> Option<DynamicImage> {
 fn decode_thumb_page(book: &Book, reader: &mut Option<Reader>, idx: usize) -> Option<DynamicImage> {
     if book.kind == BookKind::Dir {
         if let Some(p) = book.pages.get(idx) {
-            if crate::paint::is_paint_ext(&page_ext(p)) {
+            let ext = page_ext(p);
+            if crate::paint::is_paint_ext(&ext) {
                 if let Some(img) = paint_thumb(Path::new(p)) {
                     return Some(img);
                 }
                 // 有的 .sai2 没写 `thum` 预览块：退回整页解码，再在小图上取缩略
                 return decode_page(book, reader, idx);
+            }
+            // PSD / Photoshop TIFF / EXIF JPEG 自带缩略图：直接取内置小图，
+            // 不用为了抽屉里一张小图把整张几千万像素的原图重新解一遍。
+            if let Some(img) = crate::embed_thumb::embedded_thumbnail(Path::new(p)) {
+                return Some(img);
             }
         }
     }
@@ -576,7 +745,7 @@ fn thumb_cache_path(book: &Book, idx: usize) -> Option<PathBuf> {
         .ok()?
         .as_secs();
     let key = format!(
-        "1|{}|{}|{}|{}",
+        "2|{}|{}|{}|{}",
         book.path.display(),
         mtime,
         meta.len(),

@@ -4,6 +4,7 @@
 mod assoc;
 mod book;
 mod decode;
+mod embed_thumb;
 mod paint;
 mod psd;
 mod ui;
@@ -503,8 +504,8 @@ impl App {
     }
 
     fn apply_actions(&mut self, window: &Arc<Window>, a: Actions) {
-        if let Some(idx) = a.goto {
-            self.viewer.goto_public(idx);
+        if let Some((idx, follow_strip)) = a.goto {
+            self.viewer.goto_public(idx, follow_strip);
         }
         if a.drag {
             let _ = window.drag_window();

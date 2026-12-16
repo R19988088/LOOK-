@@ -28,7 +28,8 @@ pub struct Actions {
     pub maximize: bool,
     pub drag: bool,
     pub open_dialog: bool,
-    pub goto: Option<usize>,
+    /// (页码, 是否让底部缩略图条跟随滚动到当前页)
+    pub goto: Option<(usize, bool)>,
     pub open_path: Option<PathBuf>,
     pub toggle_theme: bool,
 }
@@ -81,8 +82,10 @@ pub struct Viewer {
     thumb_h: f32,
     /// 点抽屉两侧小箭头时，缩略图条平滑滚向的目标位置
     strip_target: Option<f32>,
-    /// 刚打开一本书时，把当前页的缩略图滚到中间一次（之后点缩略图不再自动跳）
-    strip_center_once: bool,
+    /// 当前页变了 / 刚开书：下一帧把缩略图条滚到当前页缩略图的位置
+    strip_follow: bool,
+    /// 这本书是否已经开始后台预生成全部缩略图
+    thumbs_bg_started: bool,
     status: String,
 
     /// 左侧"最近打开"
@@ -399,7 +402,8 @@ impl Viewer {
             drawer_grab: 0.0,
             thumb_h: 58.0,
             strip_target: None,
-            strip_center_once: false,
+            strip_follow: false,
+            thumbs_bg_started: false,
             status: String::new(),
             recent,
             recent_open: false,
@@ -499,7 +503,8 @@ impl Viewer {
                 self.current = start;
                 self.strip_scroll = 0.0;
                 self.strip_target = None;
-                self.strip_center_once = start > 0;
+                self.strip_follow = true;
+                self.thumbs_bg_started = false;
                 self.status.clear();
                 // 换书不动左右阅读朝向：漫画的「右开」是要一直用的设置
                 self.spread_drag = None;
@@ -758,8 +763,8 @@ impl Viewer {
         self.book.as_ref().map(|b| b.len()).unwrap_or(0)
     }
 
-    pub fn goto_public(&mut self, idx: usize) {
-        self.goto(idx);
+    pub fn goto_public(&mut self, idx: usize, follow_strip: bool) {
+        self.goto_inner(idx, follow_strip);
     }
 
     pub fn next_public(&mut self) {
@@ -814,6 +819,10 @@ impl Viewer {
     }
 
     fn goto(&mut self, idx: usize) {
+        self.goto_inner(idx, true);
+    }
+
+    fn goto_inner(&mut self, idx: usize, follow_strip: bool) {
         let total = self.total();
         if total == 0 {
             return;
@@ -829,6 +838,10 @@ impl Viewer {
                 self.decoder.bump();
             }
             self.strip_velocity = 0.0;
+            // 上面翻页 / 跳页时，底部缩略图条跟着滚到当前页；点缩略图本身不重新滚动
+            if follow_strip {
+                self.strip_follow = true;
+            }
         }
     }
 
@@ -965,6 +978,15 @@ impl Viewer {
                 }
                 self.decoder.request_full(&book, idx, self.book_id);
                 crate::trace(&format!("pump: requested full idx={}", idx));
+            }
+
+            // 当前页整页已经显示出来以后，后台慢慢把整本书的缩略图都生成到磁盘缓存：
+            // 这样抽屉还没拉开也在准备，之后翻页/拉开抽屉不用一张张现解。
+            // 缩略图线程会给整页解码让路，不会拖慢当前页打开。
+            let cur_ready = self.full.contains_key(&cur) || self.failed_full.contains(&cur);
+            if !self.thumbs_bg_started && cur_ready {
+                self.thumbs_bg_started = true;
+                self.decoder.prefetch_thumbs(&book, cur, self.book_id);
             }
 
             // 缩略图只为「抽屉里看得见的那几张」解：抽屉没拉开就一张都不解。
@@ -1270,11 +1292,14 @@ impl Viewer {
                 Stroke::NONE,
             ));
             if hovered && !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
-                actions.goto = Some(if right_side {
-                    self.current + 1
-                } else {
-                    self.current.saturating_sub(1)
-                });
+                actions.goto = Some((
+                    if right_side {
+                        self.current + 1
+                    } else {
+                        self.current.saturating_sub(1)
+                    },
+                    true,
+                ));
             }
             if t > 0.0 && t < 1.0 {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
@@ -3263,10 +3288,19 @@ impl Viewer {
             } else {
                 self.thumb_win_valid = false;
             }
-            // hover 只用来判定点击，不再额外画框；点了也不把条子自动滚到别的位置
+            // 本帧才刚算出可见区间时，pump 已经跑过了；主动要下一帧来排这几张缩略图
+            if self.thumb_win_valid {
+                let (lo, hi) = self.thumb_win;
+                if (lo..=hi).any(|i| {
+                    !self.thumbs.contains_key(&i) && !self.failed_thumbs.contains(&i)
+                }) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                }
+            }
+            // 点缩略图本身：它已经在眼前，不让条子再滚；上面翻页时才会自动跟随
             if let Some(idx) = hovered_idx {
                 if !self.modal_active() && ctx.input(|i| i.pointer.primary_clicked()) {
-                    actions.goto = Some(idx);
+                    actions.goto = Some((idx, false));
                 }
             }
         }
@@ -3284,12 +3318,19 @@ impl Viewer {
         }
         let max_scroll = (self.content_width(total, self.thumb_h) - strip.width()).max(0.0);
 
-        // 刚打开一本书时把当前页的缩略图滚到中间一次
-        if self.strip_center_once {
+        // 当前页变了 / 刚开书：让缩略图条平滑滚到当前页缩略图（居中）。
+        // 抽屉还在展开动画里时继续跟着 thumb_h 重算目标，别拿展开到一半的尺寸算偏了。
+        if self.strip_follow {
             let (cx, cw) = self.span_at(self.current, self.thumb_h);
-            self.strip_scroll =
-                (cx + cw * 0.5 - strip.width() * 0.5).clamp(0.0, max_scroll);
-            self.strip_center_once = false;
+            let target = (cx + cw * 0.5 - strip.width() * 0.5).clamp(0.0, max_scroll);
+            self.strip_velocity = 0.0;
+            self.strip_target = Some(target);
+            let drawer_settled =
+                !self.drawer_drag && (self.drawer_target - self.drawer).abs() < 0.5;
+            if drawer_settled {
+                self.strip_follow = false;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
         }
 
         // 抽屉两侧的小箭头：手动翻一屏缩略图，不跟着页码自动跳
